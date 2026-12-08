@@ -20,6 +20,8 @@ Commands:
   rename <a> <b>        # rename a session
   stop                  # stop the BloodHound services
   status                # backend, services and active session
+  view  <name>          # open a disposable COPY of a saved session side by side (Docker)
+  view  [--stop [name]] # list the open views / close one (or all of them)
 
 Backends:
   --local               Kali package (`apt install bloodhound`): local
@@ -39,15 +41,24 @@ Backend selection: the default is --local. Docker is only used when you pick it:
 If something is missing (BloodHound, first-time setup, Docker, compose file),
 the error comes with the commands to copy and paste.
 
+Views: `view` always runs on Docker, whatever the main backend is. Each view is
+its own compose project (own containers, volumes and ports, from 8081 up), so it
+runs next to the main instance: two BloodHounds on the same screen, e.g. to
+compare an old collection with a new one. A view is a copy: nothing is saved
+back to the session, and closing it deletes it. Each one takes about 3.5 GB of RAM.
+
 Sessions have the same format on both backends (pg.dump + neo4j_data.tar.gz).
 Each backend has its own active session (active.local / active.docker).
 """
 
+import hashlib
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -64,6 +75,7 @@ RED    = "\033[1;31m"
 GRN    = "\033[1;32m"
 YLW    = "\033[1;33m"
 CYN    = "\033[1;36m"
+ORG    = "\033[1;38;5;208m"     # orange (256-color palette): sessions with a view running
 
 DEVNULL = subprocess.DEVNULL
 
@@ -91,10 +103,10 @@ COMPOSE_URL = ("https://raw.githubusercontent.com/SpecterOps/BloodHound/main/"
 
 
 # ------------------------------------------------------------------ utilities
-def out(cmd):
+def out(cmd, env=None):
     """Run and return stdout (str), swallowing errors."""
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=DEVNULL, text=True, env=env)
     except FileNotFoundError:
         return ""
     return p.stdout.strip()
@@ -568,6 +580,11 @@ class LocalBackend(Backend):
     def bhapi_running(self):
         return run(["pgrep", "-x", self.BHAPI_PROC], stdout=DEVNULL).returncode == 0
 
+    @classmethod
+    def live_url(cls):
+        """URL of the instance while bhapi is running, else None (no root, no config needed)."""
+        return cls.url if out(["pgrep", "-x", cls.BHAPI_PROC]) else None
+
     def _bhapi_start(self):
         if self.bhapi_running():
             info("bhapi is already running")
@@ -618,42 +635,45 @@ class DockerBackend(Backend):
     SVC_PG    = "app-db"
     SVC_NEO4J = "graph-db"
     SVC_BH    = "bloodhound"
+    GRAPH_DIRS = ("databases/neo4j", "transactions/neo4j")     # the graph, without the `system` db
 
-    INSTALL = [
-        "sudo apt update && sudo apt install -y docker.io docker-compose",
-        "sudo systemctl enable --now docker",
-        "sudo usermod -aG docker $USER",
-        "newgrp docker",
-        f"{SELF} --docker up",
-        "",
-        "# not on Kali/Debian? https://docs.docker.com/engine/install/",
-    ]
-
-    def __init__(self, compose_file: Path):
+    def __init__(self, compose_file: Path, project=None, env=None):
         self.compose_file = compose_file
-        self.dc = ["docker", "compose", "-f", str(compose_file)]
-        self.project = compose_file.parent.name
+        # project/env are only given for views: one more instance of the same compose file
+        self.dc = ["docker", "compose", *(["-p", project] if project else []), "-f", str(compose_file)]
+        self.env = {**os.environ, **env} if env else None
+        self.project = project or compose_file.parent.name
         self.pg_user = self.pg_db = "bloodhound"
         self.neo4j_volume = f"{self.project}_neo4j-data"
+        self.ports = []                         # host ports the project publishes (set by check)
+        self.retry = f"{SELF} --docker up"      # what to run again after applying a fix
 
     def _dc(self, *args, **kw):
+        kw.setdefault("env", self.env)
         return run(self.dc + list(args), **kw)
 
     def check(self):
         if not shutil.which("docker"):
-            die("Docker is not installed.", fix=self.INSTALL)
+            die("Docker is not installed.",
+                fix=["sudo apt update && sudo apt install -y docker.io docker-compose",
+                     "sudo systemctl enable --now docker",
+                     "sudo usermod -aG docker $USER",
+                     "newgrp docker",
+                     self.retry,
+                     "",
+                     "# not on Kali/Debian? https://docs.docker.com/engine/install/"])
         p = run(["docker", "info"], stdout=DEVNULL, stderr=subprocess.PIPE, text=True)
         if p.returncode != 0:
             if "permission denied" in p.stderr.lower():
                 die("Your user is not allowed to use Docker.",
-                    fix=["sudo usermod -aG docker $USER", "newgrp docker", f"{SELF} --docker up"])
+                    fix=["sudo usermod -aG docker $USER", "newgrp docker", self.retry])
             die("The Docker service is not running.",
-                fix=["sudo systemctl enable --now docker", f"{SELF} --docker up"])
+                fix=["sudo systemctl enable --now docker", self.retry])
         if run(["docker", "compose", "version"], stdout=DEVNULL, stderr=DEVNULL).returncode != 0:
             die("The `docker compose` plugin is missing.",
-                fix=["sudo apt update && sudo apt install -y docker-compose", f"{SELF} --docker up"])
-        p = run(self.dc + ["config", "--format", "json"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                fix=["sudo apt update && sudo apt install -y docker-compose", self.retry])
+        p = self._dc("config", "--format", "json",
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if p.returncode != 0:
             die(f"`docker compose config` failed for {self.compose_file}:\n{p.stderr.strip()}")
         cfg = json.loads(p.stdout)
@@ -676,6 +696,8 @@ class DockerBackend(Backend):
                 if host in ("0.0.0.0", "::"):
                     host = "127.0.0.1"
                 self.url = f"http://{host}:{port['published']}"
+        self.ports = [int(port["published"]) for svc in svcs.values() for port in svc.get("ports") or []
+                      if isinstance(port, dict) and port.get("published")]
 
         for v in svcs[self.SVC_NEO4J].get("volumes") or []:
             if isinstance(v, dict) and v.get("target") == "/data":
@@ -753,7 +775,53 @@ class DockerBackend(Backend):
     def neo4j_clean_graph(self):
         self._neo4j_volume_sh("rm -rf /data/databases/neo4j /data/transactions/neo4j")
 
+    def neo4j_restore_graph_from(self, src: Path):
+        """Restore ONLY the graph from a session tarball, keeping this instance's own
+        `system` db. The password lives there, so a session saved on another install
+        (e.g. the Kali package) opens with the password this instance already has."""
+        f = shlex.quote(f"/backup/{src.name}")
+        dirs = " ".join(f"/data/{d}" for d in self.GRAPH_DIRS)
+        members = " ".join(f"./{d}" for d in self.GRAPH_DIRS)
+        self._neo4j_volume_sh(
+            f"o=$(stat -c %u:%g /data) && rm -rf {dirs} "
+            f"&& tar xzf {f} -C /data {members} && chown -R \"$o\" {dirs}",
+            backup_dir=src.parent.resolve(), readonly=True)
+
     # ----------------------------------------------------------- services
+    def pull_missing(self):
+        """Download the images the project still lacks, with the progress on screen
+        (views run compose with COMPOSE_PROGRESS=quiet, so a first download would look hung)."""
+        images = out(self.dc + ["config", "--images"], env=self.env).split()
+        missing = [i for i in images
+                   if run(["docker", "image", "inspect", i], stdout=DEVNULL, stderr=DEVNULL).returncode != 0]
+        if not missing:
+            return
+        info(f"Downloading {len(missing)} image(s), first time only: {', '.join(missing)}")
+        env = {k: v for k, v in (self.env or os.environ).items() if k != "COMPOSE_PROGRESS"}
+        if run(self.dc + ["pull"], env=env).returncode != 0:
+            raise RuntimeError("`docker compose pull` failed.")
+
+    def init_databases(self):
+        """First start of a brand-new project: both databases come up once, so that Neo4j
+        creates its own `system` db (with the password from the compose file), and then
+        Neo4j stops again so the graph can be written. BloodHound itself is not started."""
+        if self._dc("up", "-d", "--wait", self.SVC_PG, self.SVC_NEO4J).returncode != 0:
+            raise RuntimeError(f"Could not start the {self.SVC_PG} / {self.SVC_NEO4J} services.")
+        self._dc("stop", self.SVC_NEO4J, stderr=DEVNULL)
+
+    def destroy(self):
+        """Remove the whole project: containers, network and volumes."""
+        cmd = self.dc if self.compose_file.is_file() else ["docker", "compose", "-p", self.project]
+        p = run(cmd + ["down", "-v", "--remove-orphans"], env=self.env,
+                stdout=DEVNULL, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"Could not remove the compose project {self.project}:\n{stderr_tail(p)}")
+        # without the compose file `down` cannot name the volumes: sweep them by label
+        left = out(["docker", "volume", "ls", "-q", "--filter",
+                    f"label=com.docker.compose.project={self.project}"]).split()
+        if left:
+            run(["docker", "volume", "rm", *left], stdout=DEVNULL, stderr=DEVNULL)
+
     def start_app(self):
         info("Starting containers (this can take a while...)")
         if self._dc("up", "-d", "--wait").returncode != 0:
@@ -771,7 +839,7 @@ class DockerBackend(Backend):
         self._dc("stop", stderr=DEVNULL)
 
     def login_hint(self):
-        logs = out(self.dc + ["logs", "--no-log-prefix", "--tail", "500", self.SVC_BH])
+        logs = out(self.dc + ["logs", "--no-log-prefix", "--tail", "500", self.SVC_BH], env=self.env)
         pw = [l.split(":", 1)[1].strip(" #") for l in logs.splitlines()
               if "Initial Password Set To:" in l]
         if pw:
@@ -779,13 +847,26 @@ class DockerBackend(Backend):
         return f"Login: admin (initial password: docker compose -f {self.compose_file} logs {self.SVC_BH})"
 
     def _ps(self):
-        raw = out(self.dc + ["ps", "-a", "--format", "json"])
+        raw = out(self.dc + ["ps", "-a", "--format", "json"], env=self.env)
         try:
             rows = json.loads(raw) if raw.startswith("[") else [
                 json.loads(l) for l in raw.splitlines() if l.strip()]
         except json.JSONDecodeError:
             rows = []
         return {r.get("Service"): r for r in rows}
+
+    def live_url(self):
+        """URL of the BloodHound container while it is running, else None (works without check())."""
+        row = self._ps().get(self.SVC_BH) or {}
+        if row.get("State") != "running":
+            return None
+        for pub in row.get("Publishers") or []:
+            if pub.get("TargetPort") == 8080 and pub.get("PublishedPort"):
+                host = pub.get("URL") or "127.0.0.1"
+                if host in ("0.0.0.0", "::"):
+                    host = "127.0.0.1"
+                return f"http://{host}:{pub['PublishedPort']}"
+        return self.url
 
     def status_lines(self):
         ps = self._ps()
@@ -850,6 +931,24 @@ def parse_global_flags(argv):
     return backend, compose, rest
 
 
+def locate_compose(compose, retry, retry_with_path):
+    """Path of BloodHound's compose file: the one given, or the one found on disk.
+    `retry` / `retry_with_path` = how to run the command again, shown when there is none."""
+    compose = compose or find_compose_file()
+    if not compose:
+        die("Could not find BloodHound's docker-compose file (looked from this directory "
+            "upwards, in ~/bloodhound and in ~/.config/bloodhound).",
+            fix=["mkdir -p ~/bloodhound",
+                 f"curl -L -o ~/bloodhound/docker-compose.yml {COMPOSE_URL}",
+                 f"{SELF} {retry}",
+                 "",
+                 f"# already have the file somewhere else?  {SELF} --compose-file PATH {retry_with_path}"])
+    compose = Path(compose).expanduser().resolve()
+    if not compose.is_file():
+        die(f"compose file does not exist: {compose}")
+    return compose
+
+
 def resolve_backend(flag, compose_flag):
     cfg = load_user_config()
     # local is the default; docker is only used when the user picks it (flag, variable or saved config)
@@ -860,18 +959,7 @@ def resolve_backend(flag, compose_flag):
         die(f"invalid backend: {choice!r} (use docker or local)")
 
     if choice == "docker":
-        compose = compose or find_compose_file()
-        if not compose:
-            die("Could not find BloodHound's docker-compose file (looked from this directory "
-                "upwards, in ~/bloodhound and in ~/.config/bloodhound).",
-                fix=["mkdir -p ~/bloodhound",
-                     f"curl -L -o ~/bloodhound/docker-compose.yml {COMPOSE_URL}",
-                     f"{SELF} --docker up",
-                     "",
-                     f"# already have the file somewhere else?  {SELF} --compose-file PATH up"])
-        compose = Path(compose).expanduser().resolve()
-        if not compose.is_file():
-            die(f"compose file does not exist: {compose}")
+        compose = locate_compose(compose, "--docker up", "up")
         backend = DockerBackend(compose)
     else:
         backend = LocalBackend()
@@ -882,6 +970,19 @@ def resolve_backend(flag, compose_flag):
             cfg["compose_file"] = str(compose)
         save_user_config(cfg)
     return backend
+
+
+def main_instance_url(backend):
+    """URL of the main instance of `backend` if its BloodHound is running right now, else
+    None. Read-only, without root and without dying: `list` uses it to tell a session that
+    is running from one that is only loaded in the databases (services stopped)."""
+    if backend == "local":
+        return LocalBackend.live_url()
+    compose = (os.environ.get("BH_COMPOSE_FILE") or load_user_config().get("compose_file")
+               or find_compose_file())
+    if not compose or not Path(compose).expanduser().is_file():
+        return None
+    return DockerBackend(Path(compose).expanduser().resolve()).live_url()
 
 
 # -------------------------------------------------------------------- helpers
@@ -950,6 +1051,213 @@ def require_existing(name, usage):
         die(usage if not name else f"invalid name: {name}")
     if not session_path(name).exists():
         die(f"Session '{name}' does not exist. See 'list'.")
+
+
+# ---------------------------------------------------------------------- views
+# A view is a disposable COPY of a saved session, running next to the main instance in a
+# compose project of its own (containers, volumes and ports). Nothing is ever saved back.
+
+# variables the official compose file reads, with the first port tried for each one
+# (the main instance keeps the defaults: 8080 / 7687 / 7474)
+VIEW_PORTS = {"BLOODHOUND_PORT": 8081, "NEO4J_DB_PORT": 7688, "NEO4J_WEB_PORT": 7475}
+VIEW_RAM_GB = 4         # an idle instance was measured at about 3.5 GB
+VIEW_USAGE = "usage: BH_Handler.py view <name>  |  view  |  view --stop [<name>]"
+
+
+def load_views():
+    try:
+        return json.loads((BASE / "views.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_views(views):
+    f = BASE / "views.json"
+    if views:
+        f.write_text(json.dumps(views, indent=2) + "\n")
+        chown_real(BASE)
+    else:
+        f.unlink(missing_ok=True)
+
+
+def view_project(name):
+    """Compose project of a session's view. Project names only take [a-z0-9_-], so two
+    session names could collapse into the same slug: the hash keeps them apart."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:30] or "session"
+    return f"bhview-{slug}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
+
+
+def port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_view_ports(views):
+    """First free port for each variable, skipping the ones other views already hold."""
+    taken = {p for v in views.values() for p in v["ports"].values()}
+    ports = {}
+    for var, port in VIEW_PORTS.items():
+        while port in taken or not port_free(port):
+            port += 1
+        taken.add(port)
+        ports[var] = port
+    return ports
+
+
+def mem_available_gb():
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024 / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def view_backend(entry):
+    # quiet: compose would print some forty progress lines every time a view opens
+    env = {var: str(port) for var, port in entry["ports"].items()}
+    return DockerBackend(Path(entry["compose_file"]), project=entry["project"],
+                         env={**env, "COMPOSE_PROGRESS": "quiet"})
+
+
+def running_view_projects():
+    """Compose projects whose BloodHound container is running right now (a single docker call)."""
+    return set(out(["docker", "ps", "--filter", "status=running",
+                    "--filter", f"label=com.docker.compose.service={DockerBackend.SVC_BH}",
+                    "--format", '{{.Label "com.docker.compose.project"}}']).split())
+
+
+def refuse_if_viewed(name):
+    if name in load_views():
+        die(f"'{name}' has an open view. Close it first: BH_Handler.py view --stop {shlex.quote(name)}")
+
+
+def view_ready(name, be, fresh_db=False):
+    print()
+    if not http_up(be.url):
+        warn(f"The view of '{name}' is not answering on {be.url}. "
+             f"Check: {' '.join(be.dc)} logs {be.SVC_BH}")
+        return
+    info(f"View of '{name}' is up  |  {be.url}")
+    info(be.login_hint() if fresh_db else "Log in with this session's own BloodHound user and password.")
+    info(f"Nothing done here is saved back. Close it with: BH_Handler.py view --stop {shlex.quote(name)}")
+    open_browser(be.url)
+
+
+def close_view(name):
+    """Delete a view (containers, network and volumes of the copy) and forget it."""
+    views = load_views()
+    entry = views.pop(name, None)
+    if entry is None:
+        return False
+    view_backend(entry).destroy()
+    save_views(views)
+    return True
+
+
+def open_view(name, compose_flag):
+    require_existing(name, VIEW_USAGE)
+    views = load_views()
+    retry = f"view {shlex.quote(name)}"
+    if name in views:
+        be = view_backend(views[name])
+        be.retry = f"{SELF} {retry}"
+        if not shutil.which("docker"):
+            be.check()                  # stops here, with the install commands
+        if be._ps():                    # its containers still exist (running or not): bring it back
+            be.check()
+            info(f"The view of '{name}' is already open. Starting...")
+            be.start_app()
+            view_ready(name, be)
+            return
+        close_view(name)                # registered, but Docker no longer has it: start over
+        views = load_views()
+
+    cfg = load_user_config()
+    compose = locate_compose(
+        compose_flag or os.environ.get("BH_COMPOSE_FILE") or cfg.get("compose_file"), retry, retry)
+    entry = {"project": view_project(name), "compose_file": str(compose),
+             "ports": pick_view_ports(views), "opened": datetime.now().isoformat(timespec="seconds")}
+    be = view_backend(entry)
+    be.retry = f"{SELF} {retry}"
+    be.check()
+    if sorted(be.ports) != sorted(entry["ports"].values()):
+        die(f"{compose} does not take its ports from {' / '.join(VIEW_PORTS)}, so a second "
+            f"instance would collide with the first one. Use the official compose file: {COMPOSE_URL}")
+    entry["url"] = be.url
+
+    sp = session_path(name)
+    pg, neo = sp / "pg.dump", sp / "neo4j_data.tar.gz"
+    has_pg = pg.exists() and pg.stat().st_size > 0
+    if any(f.read_text().strip() == name for f in active_markers()):
+        saved = max((f.stat().st_mtime for f in (pg, neo) if f.exists()), default=None)
+        when = datetime.fromtimestamp(saved).isoformat(" ", "seconds") if saved else "never"
+        warn(f"'{name}' is the active session: the view shows its last SAVED state ({when}). "
+             f"Run 'save' first to include what you did since then.")
+    ram = mem_available_gb()
+    if ram is not None and ram < VIEW_RAM_GB:
+        warn(f"Only {ram:.1f} GB of RAM available and a view takes about 3.5 GB: "
+             f"it may be slow or fail to start.")
+
+    info(f"Opening a view of '{name}' on {be.url} (a disposable copy; the session is only read)")
+    views[name] = entry                 # registered first, so a failure below can still be cleaned up
+    save_views(views)
+    try:
+        be.pull_missing()
+        info("Creating the copy's databases and loading the session into them")
+        be.init_databases()
+        if has_pg:
+            be.pg_restore_from(pg)
+        else:
+            warn("session has no PostgreSQL dump (or an empty one); the view starts with an empty database")
+        if neo.exists():
+            be.neo4j_restore_graph_from(neo)
+        else:
+            warn("session has no Neo4j snapshot; the view starts with an empty graph")
+        be.start_app()
+    except (RuntimeError, subprocess.CalledProcessError, SystemExit, KeyboardInterrupt):
+        warn("Could not open the view; removing what was created.")
+        close_view(name)
+        raise
+    view_ready(name, be, fresh_db=not has_pg)
+
+
+def close_views(name):
+    views = load_views()
+    if name and name not in views:
+        die(f"There is no open view of '{name}'. See: BH_Handler.py view")
+    if not views:
+        info("No open views.")
+        return
+    if not shutil.which("docker"):
+        die("`docker` not found in PATH: cannot remove the view's containers.")
+    for n in [name] if name else sorted(views):
+        info(f"Closing the view of '{n}' (the copy's containers and volumes are deleted)")
+        close_view(n)
+    info("Done. The sessions themselves were not touched.")
+
+
+def list_views():
+    views = load_views()
+    if not views:
+        info("No open views. Open one with:  BH_Handler.py view <name>")
+        return
+    print(f"\n{B}BloodHound views{R}   (disposable copies; nothing is saved back)\n")
+    print(f"   {'SESSION':<18}{'URL':<26}{'STATE':<10}OPENED")
+    print(f"   {'-'*16:<18}{'-'*22:<26}{'-'*7:<10}{'-'*16}")
+    for n in sorted(views):
+        entry = views[n]
+        be = view_backend(entry)
+        row = be._ps().get(be.SVC_BH)
+        state = row.get("State", "?") if row else "gone"
+        mark = f"{ORG}*{R}" if state == "running" else " "
+        print(f" {mark} {n:<18}{entry.get('url', '?'):<26}{state:<10}{entry['opened'][:16].replace('T', ' ')}")
+    print()
 
 
 # ------------------------------------------------------------------- commands
@@ -1051,27 +1359,56 @@ def cmd_save(args, be):
 
 def cmd_list(args, be=None):
     markers = active_markers()
-    act = {f.read_text().strip() for f in markers}
     names = sorted(p.name for p in SESS_DIR.iterdir() if p.is_dir())
     if not names:
         info("No saved sessions yet. Create one with:  BH_Handler.py new <name>")
         if not markers:
             info("Current live session: scratch (unnamed). Save it with:  save <name>")
         return
-    print(f"\n{B}BloodHound sessions{R}   (* = active)\n")
+    # The marks show what is RUNNING. An active session whose services are stopped is still
+    # the one loaded in the databases (`up` resumes it, `save` writes to it), so its marker
+    # stays on disk; it only loses the mark here and goes to the footer instead.
+    default = os.environ.get("BH_BACKEND") or load_user_config().get("backend") or "local"
+    live, idle = {}, []             # session -> URL  /  [(session, backend)] loaded but stopped
+    for f in markers:
+        backend = f.suffix[1:] or default       # no suffix: file written by an older version
+        url = main_instance_url(backend)
+        if url:
+            live[f.read_text().strip()] = url
+        else:
+            idle.append((f.read_text().strip(), backend))
+    views = load_views()
+    running = running_view_projects() if views else set()
+    # with no view registered the header stays exactly as it always was
+    legend = f"{GRN}*{R} = active   {ORG}*{R} = view running" if views else "* = active"
+    print(f"\n{B}BloodHound sessions{R}   ({legend})\n")
     print(f"   {'NAME':<18}{'CREATED':<20}{'SIZE':>7}  DESCRIPTION")
     print(f"   {'-'*16:<18}{'-'*18:<20}{'-'*5:>7}  {'-'*18}")
     for n in names:
         meta = read_meta(n)
         size = (out(["du", "-sh", str(session_path(n))]).split("\t") or ["-"])[0] or "-"
-        mark = f"{GRN}*{R}" if n in act else " "
         created = (meta.get("created") or "?")[:19].replace("T", " ")
-        print(f" {mark} {n:<18}{created:<20}{size:>7}  {meta.get('description','')}")
+        view = views.get(n)
+        viewing = bool(view) and view["project"] in running
+        # the mark sits right before the name; a session that is active AND viewed gets both
+        marks = (f"{ORG}*{R}" if viewing else "") + (f"{GRN}*{R}" if n in live else "")
+        pad = " " * (2 - viewing - (n in live))
+        note = f"  {GRN}[active: {live[n]}]{R}" if n in live else ""
+        if viewing:
+            note += f"  {ORG}[view: {view.get('url', '?')}]{R}"
+        elif view:
+            note += "  [view stopped]"
+        print(f"{pad}{marks} {n:<18}{created:<20}{size:>7}  {meta.get('description','')}{note}")
     if not markers:
         print("\n   (current live session: scratch, unnamed)")
     elif len(markers) > 1:
         print("\n   active: " + ", ".join(
             f"{f.read_text().strip()} ({f.suffix[1:] or 'backend not recorded'})" for f in markers))
+    if idle:
+        print()
+    for name, backend in idle:
+        up = f"--{backend} up" if len(markers) > 1 else "up"
+        print(f"   (current live session: {name}, stopped; '{up}' starts it again)")
     print()
 
 
@@ -1080,6 +1417,7 @@ def cmd_del(args, be=None):
     require_existing(name, "usage: BH_Handler.py del <name>")
     if any(f.read_text().strip() == name for f in active_markers()):
         die(f"'{name}' is the ACTIVE session. Switch with 'use <other>' or 'clean' before deleting it.")
+    refuse_if_viewed(name)
     shutil.rmtree(session_path(name))
     info(f"Session '{name}' deleted.")
 
@@ -1091,6 +1429,7 @@ def cmd_rename(args, be=None):
     require_existing(old, "usage: BH_Handler.py rename <old> <new>")
     if session_path(new).exists():
         die(f"Session '{new}' already exists.")
+    refuse_if_viewed(old)
     session_path(old).rename(session_path(new))
     meta = read_meta(new)
     write_meta(new, meta.get("description", ""), meta.get("created"))
@@ -1116,6 +1455,20 @@ def cmd_status(args, be):
     print(f"  {'Sessions in':<14}: {SESS_DIR}\n")
 
 
+def cmd_view(args, compose_flag=None):
+    stop = "--stop" in args
+    names = [a for a in args if a != "--stop"]
+    if len(names) > 1 or any(a.startswith("--") for a in names):
+        die(VIEW_USAGE)
+    name = names[0] if names else None
+    if stop:
+        close_views(name)
+    elif name:
+        open_view(name, compose_flag)
+    else:
+        list_views()
+
+
 def cmd_help(args=None, be=None):
     print(__doc__)
 
@@ -1131,6 +1484,7 @@ COMMANDS = {
     "rename": cmd_rename, "mv": cmd_rename,
     "stop": cmd_stop, "down": cmd_stop,
     "status": cmd_status, "st": cmd_status,
+    "view": cmd_view,
     "help": cmd_help, "-h": cmd_help, "--help": cmd_help,
 }
 
@@ -1154,6 +1508,14 @@ def main():
     init_paths()
     if handler in NO_BACKEND:
         handler(argv[1:])
+        return
+    if handler is cmd_view:
+        # always Docker, never root, and it never changes the backend saved for the main instance
+        try:
+            cmd_view(argv[1:], compose_flag)
+        except (RuntimeError, subprocess.CalledProcessError) as e:
+            err(str(e))
+            sys.exit(1)
         return
 
     be = resolve_backend(flag, compose_flag)

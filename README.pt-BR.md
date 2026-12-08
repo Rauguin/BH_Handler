@@ -53,6 +53,8 @@ engajamentos **sem mexer no BloodHound na mão** — sai de "um domínio por vez
   seu usuário (basta estar no grupo `docker`).
 - **Erro já vem com a solução** — se faltar o BloodHound, o setup inicial, o Docker ou
   o compose, a mensagem traz os comandos prontos para copiar e colar.
+- **Cópias lado a lado** — `view <nome>` abre uma cópia descartável de uma sessão salva
+  ao lado da principal, em porta própria, para comparar duas coletas na mesma tela.
 
 ## Backends
 
@@ -106,8 +108,14 @@ Login: `admin / admin` no pacote Kali. No Docker, cada banco novo (`new`/`clean`
 uma senha inicial aleatória — o `BH_Handler` lê dos logs do container e mostra na tela.
 
 <p align="center">
-  <img src="print_use.png" alt="BH_Handler subindo os serviços e mostrando o status da sessão ativa" width="720">
-  <br><sub>Subindo os serviços e checando o <code>status</code> da sessão ativa.</sub>
+  <img src="Print-novos/use.png" alt="BH_Handler use: uma sessão salva é carregada e o Neo4j e o bhapi sobem" width="720">
+  <br><sub><code>use</code>: a sessão salva é carregada e o BloodHound sobe em
+  <code>http://127.0.0.1:8080</code>.</sub>
+</p>
+
+<p align="center">
+  <img src="Print-novos/list.png" alt="BH_Handler list: as sessões salvas com data de criação e tamanho" width="651">
+  <br><sub><code>list</code>: todas as sessões salvas, com data de criação e tamanho.</sub>
 </p>
 
 <p align="center">
@@ -119,7 +127,7 @@ uma senha inicial aleatória — o `BH_Handler` lê dos logs do container e most
 ## Comandos
 
 <p align="center">
-  <img src="print_help.png" alt="Saída do BH_Handler --help com a lista de comandos" width="720">
+  <img src="Print-novos/help.png" alt="Saída da ajuda do BH_Handler com a lista de comandos" width="720">
   <br><sub>Ajuda do BH_Handler (<code>./BH_Handler.py</code> sem argumentos ou <code>help</code>).</sub>
 </p>
 
@@ -130,13 +138,64 @@ uma senha inicial aleatória — o `BH_Handler` lê dos logs do container e most
 | `new <nome> [desc]` | Cria uma sessão **limpa** (vazia) e troca pra ela |
 | `clean` (`reset`, `fresh`) | Zera os bancos vivos → scratch limpo (sem nome) |
 | `use <nome>` (`switch`) | Troca para uma sessão salva (restaura os dados dela) |
-| `list` (`ls`) | Lista todas as sessões (`*` = ativa) com tamanho e descrição |
+| `list` (`ls`) | Lista todas as sessões com tamanho e descrição; a ativa ganha um `*` e a URL enquanto o BloodHound está rodando |
 | `save [nome]` | Salva o estado atual (na ativa, ou criando/usando `<nome>`) |
 | `del <nome>` (`rm`) | Remove uma sessão salva |
 | `rename <a> <b>` (`mv`) | Renomeia uma sessão |
 | `stop` (`down`) | Para os serviços (ver tabela de backends) |
 | `status` (`st`) | Backend, estado dos serviços e da sessão ativa |
+| `view <nome>` | Abre uma cópia descartável de uma sessão salva, lado a lado (Docker, porta própria) |
+| `view` | Lista as cópias abertas |
+| `view --stop [nome]` | Fecha uma cópia, ou todas (a cópia é apagada) |
 | `help` | Ajuda |
+
+## Lado a lado: `view`
+
+A instância principal guarda uma sessão por vez. O `view` abre **outro** BloodHound ao
+lado dela, com uma cópia de uma sessão salva, para ter dois na mesma tela: por exemplo,
+uma coleta de meses atrás ao lado da atual, para ver quais ACLs mudaram.
+
+```bash
+./BH_Handler.py use acme-2026-12      # instância principal, como sempre: http://127.0.0.1:8080
+./BH_Handler.py view acme-2026-06     # cópia da coleta antiga: http://127.0.0.1:8081
+./BH_Handler.py view                  # lista as cópias abertas
+./BH_Handler.py view --stop           # fecha todas (ou: view --stop acme-2026-06)
+```
+
+<p align="center">
+  <img src="Print-novos/view.png" alt="Primeiro view numa máquina sem o arquivo compose: o erro traz os comandos e, depois de rodá-los, a cópia sobe na porta 8081">
+  <br><sub>Primeiro <code>view</code> numa máquina sem o arquivo compose: o erro traz os comandos
+  para copiar e colar e, depois deles, a cópia sobe na porta 8081.</sub>
+</p>
+
+<p align="center">
+  <img src="Print-novos/view2.png" alt="BH_Handler list com uma cópia rodando: a sessão ativa marcada em verde e a sessão com cópia aberta em laranja, com a URL da cópia" width="667">
+  <br><sub><code>list</code> com uma cópia rodando: a sessão ativa em verde e a sessão com
+  cópia aberta em laranja, com a URL da cópia.</sub>
+</p>
+
+- **Sempre no Docker, qualquer que seja o backend principal.** Cada cópia é um projeto
+  compose próprio (containers, volumes e portas, a partir da 8081), então nunca toca na
+  instância principal, que pode continuar no `local`. Precisa do Docker e do compose
+  oficial; se faltar um deles, o erro mostra os comandos (bloco "docker" de
+  [Primeira vez](#primeira-vez)).
+- **É uma cópia, e é descartável.** Os arquivos da sessão são apenas lidos. Nada do que
+  você fizer na cópia (marcações, queries salvas) é gravado de volta, e fechar a cópia
+  a apaga. A imagem do BloodHound no Docker pode ser mais nova que o pacote Kali; nesse
+  caso ela atualiza o banco da cópia ao abrir, mais um motivo para não gravar de volta.
+- **Login:** o usuário e a senha do BloodHound da própria sessão, os mesmos que você usa
+  depois de um `use`.
+- **Cerca de 3,5 GB de RAM por cópia aberta** (medido em repouso). O `view` avisa quando
+  há menos de 4 GB disponíveis.
+- **Só o estado salvo.** A cópia da sessão ativa mostra o que foi salvo por último: rode
+  `save` antes.
+- **O `list` mostra o que está rodando.** A sessão com cópia rodando ganha um `*` laranja
+  antes do nome e a URL da cópia no fim da linha; a sessão ativa ganha um `*` verde e a
+  sua própria URL. Depois de um `stop` (ou com os containers da cópia parados) a marca
+  some: o rodapé passa a dizer qual sessão continua carregada e que o `up` a traz de
+  volta, e a cópia parada aparece como `[view stopped]`.
+- `del` e `rename` recusam uma sessão com cópia aberta. Depois de um reboot os
+  containers ficam parados: `view <nome>` traz a mesma cópia de volta.
 
 ## Requisitos
 
@@ -146,6 +205,7 @@ uma senha inicial aleatória — o `BH_Handler` lê dos logs do container e most
 - **docker:** Docker + plugin `docker compose` v2, usuário com acesso ao daemon e o
   [docker-compose oficial](https://github.com/SpecterOps/BloodHound) (serviços
   `app-db`, `graph-db`, `bloodhound`)
+- **view:** o mesmo que o **docker**, mesmo quando o backend principal é o `local`
 
 ### Primeira vez
 
@@ -230,6 +290,12 @@ Para usar o backend local dentro do WSL, siga o bloco "local" de
    o comando para com erro em vez de seguir.
 4. **Limpar** — recria o banco vazio e remove só o grafo `neo4j`, **preservando** o db
    `system` do Neo4j (mantém a autenticação) — o BloodHound re-migra o schema no boot.
+5. **View** — `docker compose -p bhview-<sessão>` com portas próprias dá uma segunda
+   instância, independente, do mesmo compose. Os bancos sobem uma vez (para o Neo4j
+   criar o seu próprio db `system`), o dump entra com `pg_restore`, e do tarball do
+   Neo4j é extraído **só o grafo** (`databases/neo4j` + `transactions/neo4j`). A senha
+   fica no db `system`, então uma sessão salva pelo pacote Kali abre com a senha que o
+   container já tem.
 
 ## Estrutura
 ```
@@ -240,6 +306,7 @@ caramelo.jpeg     logo da equipe
   ├── active.local             sessão ativa no backend local
   ├── active.docker            sessão ativa no backend docker
   ├── config.json              backend + compose escolhidos via flag
+  ├── views.json               cópias abertas (projeto e portas de cada uma)
   ├── sessions/<nome>/         pg.dump + neo4j_data.tar.gz + meta.json
   └── logs/bhapi.log
 ```
