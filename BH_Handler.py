@@ -1,42 +1,46 @@
 #!/usr/bin/env python3
 """
-BH_Handler - gerenciador de sessoes para o BloodHound CE (pacote Kali ou Docker Compose).
+BH_Handler - session manager for BloodHound CE (Kali package or Docker Compose).
 
-Cada "sessao" e um par independente (banco PostgreSQL do BloodHound + grafo
-Neo4j). Permite manter varios dominios/analises separados e atemporais,
-trocando entre eles sem mexer no BloodHound na mao.
+Each "session" is an independent pair (BloodHound's PostgreSQL database + Neo4j
+graph). Keep several domains/engagements apart for as long as you want, and
+switch between them without touching BloodHound by hand.
 
-Uso:
-  BH_Handler.py [--docker|--local] [--compose-file PATH] <comando> [args]
+Usage:
+  BH_Handler.py [--docker|--local] [--compose-file PATH] <command> [args]
 
-Comandos:
-  up                    # sobe os servicos e RETOMA a sessao ativa
-  new   <nome> [desc]   # cria uma sessao LIMPA (vazia) e troca pra ela
-  clean                 # zera os bancos VIVOS (sem nomear) -> scratch limpo
-  use   <nome>          # troca para uma sessao salva (carrega os dados dela)
-  list                  # lista todas as sessoes (marca a ativa)
-  save  [nome]          # salva o estado atual em disco (na ativa, ou num nome)
-  del   <nome>          # remove uma sessao salva
-  rename <a> <b>        # renomeia uma sessao
-  stop                  # para os servicos do BloodHound
-  status                # estado do backend, dos servicos e da sessao ativa
+Commands:
+  up                    # start the services and RESUME the active session
+  new   <name> [desc]   # create a CLEAN (empty) session and switch to it
+  clean                 # wipe the LIVE databases (unnamed) -> clean scratch
+  use   <name>          # switch to a saved session (loads its data)
+  list                  # list all sessions (marks the active one)
+  save  [name]          # save the current state to disk (active session, or a name)
+  del   <name>          # delete a saved session
+  rename <a> <b>        # rename a session
+  stop                  # stop the BloodHound services
+  status                # backend, services and active session
 
 Backends:
-  --local               pacote Kali (`apt install bloodhound`): systemd/neo4j/bhapi
-                        locais. Auto-eleva com sudo. Le /etc/bhapi/bhapi.json e
-                        /etc/neo4j/neo4j.conf.
-  --docker              docker-compose oficial da SpecterOps (servicos app-db,
-                        graph-db, bloodhound). Nao precisa de root, so acesso ao
-                        daemon Docker (grupo `docker`).
-  --compose-file PATH   compose do BloodHound (implica --docker).
+  --local               Kali package (`apt install bloodhound`): local
+                        systemd/neo4j/bhapi. Elevates itself with sudo. Reads
+                        /etc/bhapi/bhapi.json and /etc/neo4j/neo4j.conf.
+  --docker              official SpecterOps docker-compose (services app-db,
+                        graph-db, bloodhound). No root needed, only access to
+                        the Docker daemon (`docker` group).
+  --compose-file PATH   BloodHound compose file (implies --docker).
 
-Selecao do backend (primeiro que existir):
+Backend selection: the default is --local. Docker is only used when you pick it:
   1. flag --docker / --local / --compose-file
-  2. variavel BH_BACKEND=docker|local (e BH_COMPOSE_FILE=PATH)
-  3. ~/.bloodhound-sessions/config.json (gravado quando voce passa uma flag)
-  4. auto-deteccao: compose do BloodHound encontrado -> docker; senao -> local
+  2. environment BH_BACKEND=docker|local (and BH_COMPOSE_FILE=PATH)
+  3. ~/.bloodhound-sessions/config.json (written when you pass a flag;
+     to go back to the default: --local)
 
-As sessoes tem o mesmo formato nos dois backends (pg.dump + neo4j_data.tar.gz).
+If something is missing (BloodHound, first-time setup, Docker, compose file),
+the error comes with the commands to copy and paste.
+
+Sessions have the same format on both backends (pg.dump + neo4j_data.tar.gz).
+Each backend has its own active session (active.local / active.docker).
 """
 
 import json
@@ -51,9 +55,10 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 
-# cores
+# colors
 R, B   = "\033[0m", "\033[1m"
 RED    = "\033[1;31m"
 GRN    = "\033[1;32m"
@@ -68,14 +73,26 @@ def warn(msg): print(f"{YLW}[!]{R} {msg}")
 def err(msg):  print(f"{RED}[x]{R} {msg}", file=sys.stderr)
 
 
-def die(msg):
+def die(msg, fix=None):
+    """Fatal error. `fix` = ready-made lines for the user to copy and paste."""
     err(msg)
+    if fix:
+        print("\n  To fix it, copy and paste:\n", file=sys.stderr)
+        for line in fix:
+            print(f"    {line}", file=sys.stderr)
+        print(file=sys.stderr)
     sys.exit(1)
 
 
-# --------------------------------------------------------------- utilitarios
+# how to call this script from any directory (used in the suggested commands)
+SELF = f"python3 {shlex.quote(os.path.abspath(__file__))}"
+COMPOSE_URL = ("https://raw.githubusercontent.com/SpecterOps/BloodHound/main/"
+               "examples/docker-compose/docker-compose.yml")
+
+
+# ------------------------------------------------------------------ utilities
 def out(cmd):
-    """Roda e devolve stdout (str), engolindo erros."""
+    """Run and return stdout (str), swallowing errors."""
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
     except FileNotFoundError:
@@ -85,6 +102,14 @@ def out(cmd):
 
 def run(cmd, check=False, **kw):
     return subprocess.run(cmd, check=check, **kw)
+
+
+def stderr_tail(p, n=5):
+    """Last lines of a command's stderr (accepts bytes or str)."""
+    e = p.stderr or ""
+    if isinstance(e, bytes):
+        e = e.decode(errors="replace")
+    return "\n".join("    " + line for line in e.strip().splitlines()[-n:])
 
 
 def real_user():
@@ -99,7 +124,7 @@ def real_home():
 
 
 def http_up(url, timeout=2):
-    """True se algo responde HTTP em `url` (qualquer status conta)."""
+    """True if something answers HTTP at `url` (any status counts)."""
     try:
         urllib.request.urlopen(url, timeout=timeout)
         return True
@@ -129,20 +154,20 @@ def open_browser(url):
         pass
 
 
-# ------------------------------------------------------------- area de dados
-BASE = SESS_DIR = ACTIVE_F = LOG_F = CONFIG_F = None
+# ------------------------------------------------------------------ data area
+BASE = SESS_DIR = LOG_F = CONFIG_F = None
+BACKENDS = ("local", "docker")
 
 
 def init_paths():
-    global BASE, SESS_DIR, ACTIVE_F, LOG_F, CONFIG_F
+    global BASE, SESS_DIR, LOG_F, CONFIG_F
     BASE     = real_home() / ".bloodhound-sessions"
     SESS_DIR = BASE / "sessions"
-    ACTIVE_F = BASE / "active"
     LOG_F    = BASE / "logs" / "bhapi.log"
     CONFIG_F = BASE / "config.json"
     SESS_DIR.mkdir(parents=True, exist_ok=True)
     LOG_F.parent.mkdir(parents=True, exist_ok=True)
-    # devolve a posse ao usuario real (se criamos como root)
+    # give ownership back to the real user (in case we created them as root)
     try:
         pw = pwd.getpwnam(real_user())
         for p in (BASE, SESS_DIR, LOG_F.parent):
@@ -159,18 +184,35 @@ def valid_name(name):
     return bool(name) and "/" not in name and not name.startswith(".")
 
 
-def active_session():
-    if ACTIVE_F.exists():
-        return ACTIVE_F.read_text().strip() or None
-    return None
+def active_file(backend):
+    # each backend has its own live database, so each one has its own active session
+    return BASE / f"active.{backend}"
 
 
-def set_active(name):
+def active_session(backend):
+    f = active_file(backend)
+    return (f.read_text().strip() or None) if f.exists() else None
+
+
+def set_active(backend, name):
     if name is None:
-        ACTIVE_F.unlink(missing_ok=True)
+        active_file(backend).unlink(missing_ok=True)
     else:
-        ACTIVE_F.write_text(name)
+        active_file(backend).write_text(name)
     chown_real(BASE)
+
+
+def active_markers():
+    """Every active-session marker: one per backend, plus the single `active`
+    file written by older versions (until a backend adopts it)."""
+    return [f for f in (*map(active_file, BACKENDS), BASE / "active") if f.exists()]
+
+
+def adopt_legacy_active(backend):
+    """Older versions wrote a single `active` file, without saying which backend it was for."""
+    legacy = BASE / "active"
+    if legacy.exists() and not active_file(backend).exists():
+        legacy.rename(active_file(backend))
 
 
 def chown_real(*paths):
@@ -201,8 +243,8 @@ def save_user_config(cfg):
 
 # =================================================================== backends
 class Backend(ABC):
-    """Primitivas que os comandos precisam. Neo4j precisa estar PARADO para
-    snapshot/restore/clean; PostgreSQL precisa estar NO AR para dump/restore."""
+    """Primitives the commands need. Neo4j must be STOPPED for
+    snapshot/restore/clean; PostgreSQL must be UP for dump/restore."""
 
     name = "?"
     needs_root = False
@@ -216,11 +258,11 @@ class Backend(ABC):
 
     @abstractmethod
     def start_app(self):
-        """Sobe Neo4j + BloodHound (PostgreSQL ja deve estar no ar)."""
+        """Start Neo4j + BloodHound (PostgreSQL must already be up)."""
 
     @abstractmethod
     def stop_app(self):
-        """Para BloodHound + Neo4j, deixando o PostgreSQL de pe."""
+        """Stop BloodHound + Neo4j, leaving PostgreSQL up."""
 
     @abstractmethod
     def stop_all(self): ...
@@ -228,9 +270,33 @@ class Backend(ABC):
     @abstractmethod
     def pg_recreate_empty(self): ...
 
+    @abstractmethod
+    def _pg_query(self, db, sql):
+        """Run `sql` on `db` and return the output. Raises RuntimeError when it
+        cannot connect: "empty answer" and "could not ask" are different things."""
+
     def pg_db_exists(self):
-        """True se o banco da aplicacao existe (default: assume que sim)."""
-        return True
+        return self._pg_query(
+            "postgres", f"SELECT 1 FROM pg_database WHERE datname='{self.pg_db}';") == "1"
+
+    def _require_readable_dump(self, listing, src):
+        """`listing` = result of `pg_restore --list`. Called BEFORE dropping the live database."""
+        if listing.returncode != 0:
+            raise RuntimeError(f"The dump {src} is corrupted or came from a newer PostgreSQL; "
+                               f"nothing was changed.\n{stderr_tail(listing)}")
+
+    def _check_restore(self, restore):
+        """pg_restore exits 1 even on harmless errors, so it is only fatal when
+        nothing was restored; otherwise show the error instead of swallowing it."""
+        if restore.returncode == 0:
+            return
+        tables = self._pg_query(self.pg_db, "SELECT count(*) FROM pg_tables "
+                                "WHERE schemaname NOT IN ('pg_catalog', 'information_schema');")
+        if tables == "0":
+            raise RuntimeError(f"pg_restore failed and the database was left empty:\n{stderr_tail(restore)}")
+        warn(f"pg_restore finished with errors (rc={restore.returncode}); the database has "
+             f"{tables} tables. Last messages:")
+        print(stderr_tail(restore), file=sys.stderr)
 
     @abstractmethod
     def pg_dump_to(self, dest: Path): ...
@@ -249,10 +315,10 @@ class Backend(ABC):
 
     @abstractmethod
     def status_lines(self):
-        """Lista de (rotulo, valor) para o `status`."""
+        """List of (label, value) pairs for `status`."""
 
     def login_hint(self):
-        return "Login padrao: admin / admin"
+        return "Default login: admin / admin"
 
     stop_note = ""
 
@@ -261,27 +327,33 @@ class Backend(ABC):
 class LocalBackend(Backend):
     name = "local"
     needs_root = True
-    stop_note = " (PostgreSQL continua de pe para outros usos)"
+    stop_note = " (PostgreSQL stays up for other uses)"
 
-    PG_SUPER   = "postgres"                     # usuario de sistema do PostgreSQL
+    PG_SUPER   = "postgres"                     # PostgreSQL system user
     NEO4J_CONF = Path("/etc/neo4j/neo4j.conf")
     NEO4J_HTTP = "http://localhost:7474/"
     BHAPI_BIN  = "./bhapi"
     BHAPI_USER = "_bloodhound"
-    BHAPI_PROC = "bhapi"                        # nome do processo (comm) p/ pkill -x
+    BHAPI_PROC = "bhapi"                        # process name (comm) for pkill -x
     BHAPI_CONF = Path("/etc/bhapi/bhapi.json")
     BHAPI_DIRS = ("/usr/lib/bloodhound/bin", "/usr/share/bloodhound/bin")
 
-    @classmethod
-    def available(cls):
-        return shutil.which("neo4j") is not None or any(
-            Path(d, "bhapi").exists() for d in cls.BHAPI_DIRS)
+    # from nothing to BloodHound running; [1:] = first-time setup only (package already installed)
+    INSTALL = [
+        "sudo apt update && sudo apt install -y bloodhound",
+        "sudo bloodhound-setup",
+        "# the setup opens http://localhost:7474 : log in with neo4j / neo4j and set a new password.",
+        '# then write that password to "neo4j" -> "secret" in this file:',
+        f"sudoedit {BHAPI_CONF}",
+        f"{SELF} up",
+    ]
 
     def __init__(self):
-        # fallbacks; sobrescritos pelos arquivos do proprio BloodHound
+        # fallbacks; overwritten by BloodHound's own files
         self.pg_db       = "bloodhound"
         self.pg_owner    = "_bloodhound"
         self.pg_password = "bloodhound"
+        self.pg_port     = "5432"               # port bhapi connects to
         self.bhapi_dir   = self.BHAPI_DIRS[0]
         self.neo4j_data  = Path("/etc/neo4j/data")
         self._load_config()
@@ -293,6 +365,9 @@ class LocalBackend(Backend):
             self.pg_db       = db.get("database", self.pg_db)
             self.pg_owner    = db.get("username", self.pg_owner)
             self.pg_password = db.get("secret", self.pg_password)
+            addr = db.get("addr", "")
+            if ":" in addr:
+                self.pg_port = addr.rsplit(":", 1)[1]
         except (json.JSONDecodeError, OSError):
             pass
         self.neo4j_data = self._detect_neo4j_data()
@@ -302,7 +377,7 @@ class LocalBackend(Backend):
                 break
 
     def _detect_neo4j_data(self):
-        """Descobre o diretorio de dados do Neo4j a partir do neo4j.conf."""
+        """Find the Neo4j data directory from neo4j.conf."""
         data_val, home = None, Path("/usr/share/neo4j")
         try:
             lines = self.NEO4J_CONF.read_text().splitlines()
@@ -327,35 +402,58 @@ class LocalBackend(Backend):
 
     def check(self):
         missing = [b for b in ("neo4j", "pg_lsclusters", "runuser", "psql") if not shutil.which(b)]
-        if missing:
-            die(f"Faltam binarios: {', '.join(missing)}. O pacote `bloodhound` esta instalado?")
         if not Path(self.bhapi_dir, "bhapi").exists():
-            die(f"bhapi nao encontrado em {self.bhapi_dir}. Instale: sudo apt install bloodhound")
+            missing.append("bhapi")
+        if missing:
+            die(f"The BloodHound Kali package is not installed (missing: {', '.join(missing)}).",
+                fix=[*self.INSTALL, "", f"# rather run BloodHound in Docker?  {SELF} --docker up"])
+        self.pg_cluster()       # no cluster on bhapi's port: stop here (before sudo)
 
     # -------------------------------------------------------- PostgreSQL
-    def _as_pg(self, args, **kw):
-        """Roda um comando do PostgreSQL como o usuario de sistema do banco."""
-        return run(["runuser", "-u", self.PG_SUPER, "--", *args], **kw)
+    def pg_clusters(self):
+        """[(version, cluster, port, status)] for every PostgreSQL cluster."""
+        rows = (line.split() for line in out(["pg_lsclusters", "--no-header"]).splitlines())
+        return [tuple(cols[:4]) for cols in rows if len(cols) >= 4]
 
     def pg_cluster(self):
-        """(versao, cluster, porta, status) do primeiro cluster PostgreSQL."""
-        for line in out(["pg_lsclusters", "--no-header"]).splitlines():
-            cols = line.split()
-            if len(cols) >= 4:
-                return cols[0], cols[1], cols[2], cols[3]
-        return None
+        """The cluster BloodHound connects to: the one on the port from bhapi.json.
+        After a pg_upgradecluster there are two, and the old one (which moved
+        to another port) is still the first in the list."""
+        clusters = self.pg_clusters()
+        for cl in clusters:
+            if cl[2] == self.pg_port:
+                return cl
+        found = ", ".join(f"{v}/{n} (port {p})" for v, n, p, _ in clusters) or "none"
+        die(f"BloodHound connects to PostgreSQL on port {self.pg_port} ({self.BHAPI_CONF}), "
+            f"but no cluster uses that port. Clusters found: {found}.",
+            fix=["pg_lsclusters",
+                 '# point "database" -> "addr" to the port of the cluster that holds the BloodHound database:',
+                 f"sudoedit {self.BHAPI_CONF}"])
 
-    def pg_db_exists(self):
-        p = self._as_pg(["psql", "-d", "postgres", "-tAc",
-                         f"SELECT 1 FROM pg_database WHERE datname='{self.pg_db}';"],
-                        stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
-        return (p.stdout or "").strip() == "1"
+    @cached_property
+    def pg_cluster_id(self):
+        ver, cluster = self.pg_cluster()[:2]
+        return f"{ver}/{cluster}"
+
+    def _as_pg(self, args, **kw):
+        """Run a PostgreSQL command as the database's system user, on BloodHound's
+        cluster: --cluster picks the port AND the binary of the right version."""
+        return run(["runuser", "-u", self.PG_SUPER, "--",
+                    args[0], "--cluster", self.pg_cluster_id, *args[1:]], **kw)
+
+    def _pg_query(self, db, sql):
+        p = self._as_pg(["psql", "-d", db, "-tAc", sql],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"Could not query PostgreSQL (cluster {self.pg_cluster_id}):\n"
+                               f"{stderr_tail(p)}")
+        return p.stdout.strip()
 
     def _pg_refresh_collation(self):
-        """Atualiza a collation version nos bancos de sistema e no bloodhound.
+        """Refresh the collation version on the system databases and on bloodhound.
 
-        Apos um upgrade de glibc (ex: 2.42 -> 2.43), o PostgreSQL recusa criar
-        bancos a partir de templates com collation desatualizada."""
+        After a glibc upgrade (e.g. 2.42 -> 2.43), PostgreSQL refuses to create
+        databases from templates whose collation version is outdated."""
         for db in ("template1", "template0", "postgres", self.pg_db):
             if db == self.pg_db and not self.pg_db_exists():
                 continue
@@ -372,19 +470,19 @@ class LocalBackend(Backend):
                             stdout=DEVNULL, stderr=DEVNULL)
 
     def ensure_postgres(self):
-        cl = self.pg_cluster()
-        if not cl:
-            die("Nenhum cluster PostgreSQL encontrado.")
-        ver, cluster, port, status = cl
+        ver, cluster, port, status = self.pg_cluster()
         if status != "online":
-            info(f"Subindo cluster PostgreSQL {ver}/{cluster} (porta {port})")
+            info(f"Starting PostgreSQL cluster {ver}/{cluster} (port {port})")
             run(["pg_ctlcluster", ver, cluster, "start"])
         for _ in range(30):
             if run(["pg_isready", "-p", port], stdout=DEVNULL, stderr=DEVNULL).returncode == 0:
+                if self._pg_query("postgres", f"SELECT 1 FROM pg_roles WHERE rolname='{self.pg_owner}';") != "1":
+                    die(f"PostgreSQL has no '{self.pg_owner}' user: BloodHound's first-time setup was never run.",
+                        fix=self.INSTALL[1:])
                 self._pg_refresh_collation()
                 return
             time.sleep(0.5)
-        warn("PostgreSQL nao respondeu a pg_isready a tempo (seguindo assim mesmo).")
+        warn("PostgreSQL did not answer pg_isready in time (carrying on anyway).")
 
     def _pg_kill_connections(self):
         self._as_pg(["psql", "-d", "postgres", "-c",
@@ -403,7 +501,7 @@ class LocalBackend(Backend):
         self._as_pg(["createdb", "-O", self.pg_owner, self.pg_db], check=True)
 
     def pg_recreate_empty(self):
-        """Dropa e recria o banco vazio; o bhapi migra o schema no proximo boot."""
+        """Drop and recreate the database empty; bhapi migrates the schema on its next boot."""
         self._pg_drop_create()
         self._pg_set_password()
 
@@ -411,14 +509,18 @@ class LocalBackend(Backend):
         with open(dest, "wb") as f:
             p = self._as_pg(["pg_dump", "-Fc", self.pg_db], stdout=f)
         if p.returncode != 0:
-            raise RuntimeError("pg_dump falhou")
+            raise RuntimeError("pg_dump failed")
 
     def pg_restore_from(self, src: Path):
+        with open(src, "rb") as f:
+            self._require_readable_dump(
+                self._as_pg(["pg_restore", "--list"], stdin=f, stdout=DEVNULL, stderr=subprocess.PIPE), src)
         self._pg_drop_create()
         with open(src, "rb") as f:
-            self._as_pg(["pg_restore", "--no-owner", f"--role={self.pg_owner}", "-d", self.pg_db],
-                        stdin=f, stdout=DEVNULL, stderr=DEVNULL)
+            restore = self._as_pg(["pg_restore", "--no-owner", f"--role={self.pg_owner}", "-d", self.pg_db],
+                                  stdin=f, stdout=DEVNULL, stderr=subprocess.PIPE)
         self._pg_set_password()
+        self._check_restore(restore)
 
     # ------------------------------------------------------------- Neo4j
     def neo4j_running(self):
@@ -427,14 +529,14 @@ class LocalBackend(Backend):
 
     def _neo4j_start(self):
         if not self.neo4j_running():
-            info("Subindo Neo4j")
+            info("Starting Neo4j")
             run(["neo4j", "start"])
         if not wait_http(self.NEO4J_HTTP, 120, 0.5):
-            warn("Neo4j HTTP nao respondeu a tempo (seguindo assim mesmo).")
+            warn("Neo4j HTTP did not answer in time (carrying on anyway).")
 
     def _neo4j_stop(self):
         if self.neo4j_running():
-            info("Parando Neo4j")
+            info("Stopping Neo4j")
             run(["neo4j", "stop"])
             for _ in range(60):
                 if not self.neo4j_running():
@@ -442,7 +544,7 @@ class LocalBackend(Backend):
                 time.sleep(0.5)
 
     def neo4j_snapshot_to(self, dest: Path):
-        """tar.gz de TODO o diretorio de dados (Neo4j precisa estar parado)."""
+        """tar.gz of the WHOLE data directory (Neo4j must be stopped)."""
         run(["tar", "czf", str(dest), "-C", str(self.neo4j_data), "."], check=True)
 
     def neo4j_restore_from(self, src: Path):
@@ -456,7 +558,7 @@ class LocalBackend(Backend):
         run(["chown", "-R", f"{st.st_uid}:{st.st_gid}", str(self.neo4j_data)])
 
     def neo4j_clean_graph(self):
-        """Apaga so o grafo `neo4j`, preservando o db `system` (autenticacao)."""
+        """Delete only the `neo4j` graph, keeping the `system` db (authentication)."""
         for sub in ("databases/neo4j", "transactions/neo4j"):
             p = self.neo4j_data / sub
             if p.exists():
@@ -468,25 +570,25 @@ class LocalBackend(Backend):
 
     def _bhapi_start(self):
         if self.bhapi_running():
-            info("bhapi ja esta rodando")
+            info("bhapi is already running")
             return
-        info("Subindo bhapi (pode demorar um pouco...)")
+        info("Starting bhapi (this can take a while...)")
         logf = open(LOG_F, "ab")
         subprocess.Popen(["runuser", "-u", self.BHAPI_USER, "--", self.BHAPI_BIN],
                          cwd=self.bhapi_dir, stdout=logf, stderr=logf, start_new_session=True)
         if not wait_http(self.url, 180, 1):
-            warn(f"bhapi nao respondeu em {self.url} a tempo. Veja o log: {LOG_F}")
+            warn(f"bhapi did not answer at {self.url} in time. Check the log: {LOG_F}")
 
     def _bhapi_stop(self):
         if self.bhapi_running():
-            info("Parando bhapi")
+            info("Stopping bhapi")
             run(["pkill", "-x", self.BHAPI_PROC])
             for _ in range(30):
                 if not self.bhapi_running():
                     break
                 time.sleep(0.5)
 
-    # ----------------------------------------------------------- servicos
+    # ----------------------------------------------------------- services
     def start_app(self):
         self._neo4j_start()
         self._bhapi_start()
@@ -499,12 +601,11 @@ class LocalBackend(Backend):
         self.stop_app()
 
     def status_lines(self):
-        cl = self.pg_cluster()
-        pg = f"{cl[0]}/{cl[1]} porta {cl[2]} [{cl[3]}]" if cl else "nao encontrado"
+        ver, cluster, port, status = self.pg_cluster()
         return [
-            ("PostgreSQL", f"{pg}  (db={self.pg_db})"),
-            ("Neo4j", f"{'rodando' if self.neo4j_running() else 'parado'}  (data={self.neo4j_data})"),
-            ("bhapi", "rodando" if self.bhapi_running() else "parado"),
+            ("PostgreSQL", f"{ver}/{cluster} port {port} [{status}]  (db={self.pg_db})"),
+            ("Neo4j", f"{'running' if self.neo4j_running() else 'stopped'}  (data={self.neo4j_data})"),
+            ("bhapi", "running" if self.bhapi_running() else "stopped"),
         ]
 
 
@@ -512,11 +613,21 @@ class LocalBackend(Backend):
 class DockerBackend(Backend):
     name = "docker"
     needs_root = False
-    stop_note = " (containers parados; volumes preservados)"
+    stop_note = " (containers stopped; volumes kept)"
 
     SVC_PG    = "app-db"
     SVC_NEO4J = "graph-db"
     SVC_BH    = "bloodhound"
+
+    INSTALL = [
+        "sudo apt update && sudo apt install -y docker.io docker-compose",
+        "sudo systemctl enable --now docker",
+        "sudo usermod -aG docker $USER",
+        "newgrp docker",
+        f"{SELF} --docker up",
+        "",
+        "# not on Kali/Debian? https://docs.docker.com/engine/install/",
+    ]
 
     def __init__(self, compose_file: Path):
         self.compose_file = compose_file
@@ -530,20 +641,28 @@ class DockerBackend(Backend):
 
     def check(self):
         if not shutil.which("docker"):
-            die("`docker` nao encontrado no PATH.")
-        if run(["docker", "info"], stdout=DEVNULL, stderr=DEVNULL).returncode != 0:
-            die("Sem acesso ao daemon Docker (daemon parado? usuario fora do grupo `docker`?).")
+            die("Docker is not installed.", fix=self.INSTALL)
+        p = run(["docker", "info"], stdout=DEVNULL, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0:
+            if "permission denied" in p.stderr.lower():
+                die("Your user is not allowed to use Docker.",
+                    fix=["sudo usermod -aG docker $USER", "newgrp docker", f"{SELF} --docker up"])
+            die("The Docker service is not running.",
+                fix=["sudo systemctl enable --now docker", f"{SELF} --docker up"])
+        if run(["docker", "compose", "version"], stdout=DEVNULL, stderr=DEVNULL).returncode != 0:
+            die("The `docker compose` plugin is missing.",
+                fix=["sudo apt update && sudo apt install -y docker-compose", f"{SELF} --docker up"])
         p = run(self.dc + ["config", "--format", "json"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if p.returncode != 0:
-            die(f"`docker compose config` falhou para {self.compose_file}:\n{p.stderr.strip()}")
+            die(f"`docker compose config` failed for {self.compose_file}:\n{p.stderr.strip()}")
         cfg = json.loads(p.stdout)
         self.project = cfg.get("name", self.project)
         svcs = cfg.get("services", {})
         missing = {self.SVC_PG, self.SVC_NEO4J, self.SVC_BH} - set(svcs)
         if missing:
-            die(f"Compose sem os servicos esperados: {', '.join(sorted(missing))} "
-                f"(use o docker-compose oficial da SpecterOps).")
+            die(f"The compose file lacks the expected services: {', '.join(sorted(missing))} "
+                f"(use the official SpecterOps docker-compose).")
 
         env = svcs[self.SVC_PG].get("environment") or {}
         if isinstance(env, list):
@@ -571,48 +690,52 @@ class DockerBackend(Backend):
     def _pg_exec(self, args, **kw):
         return self._dc("exec", "-T", self.SVC_PG, *args, **kw)
 
-    def pg_db_exists(self):
-        p = self._pg_exec(["psql", "-U", self.pg_user, "-d", "postgres", "-tAc",
-                           f"SELECT 1 FROM pg_database WHERE datname='{self.pg_db}';"],
-                          stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
-        return (p.stdout or "").strip() == "1"
+    def _pg_query(self, db, sql):
+        p = self._pg_exec(["psql", "-U", self.pg_user, "-d", db, "-tAc", sql],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"Could not query PostgreSQL (service {self.SVC_PG}):\n"
+                               f"{stderr_tail(p)}")
+        return p.stdout.strip()
 
     def ensure_postgres(self):
         if self._dc("up", "-d", "--wait", self.SVC_PG).returncode != 0:
-            die(f"Nao consegui subir o servico {self.SVC_PG}.")
+            die(f"Could not start the {self.SVC_PG} service.")
 
     def pg_recreate_empty(self):
-        """Dropa e recria o banco vazio; o BloodHound migra o schema no proximo boot."""
+        """Drop and recreate the database empty; BloodHound migrates the schema on its next boot."""
         self._pg_exec(["dropdb", "-U", self.pg_user, "--if-exists", "--force", self.pg_db],
                       stdout=DEVNULL, stderr=DEVNULL)
         if self._pg_exec(["createdb", "-U", self.pg_user, "-O", self.pg_user, self.pg_db]).returncode != 0:
-            raise RuntimeError("createdb falhou")
+            raise RuntimeError("createdb failed")
 
     def pg_dump_to(self, dest: Path):
         with open(dest, "wb") as f:
             p = self._pg_exec(["pg_dump", "-U", self.pg_user, "-Fc", self.pg_db], stdout=f)
         if p.returncode != 0:
-            raise RuntimeError("pg_dump falhou")
+            raise RuntimeError("pg_dump failed")
 
     def pg_restore_from(self, src: Path):
+        with open(src, "rb") as f:
+            self._require_readable_dump(
+                self._pg_exec(["pg_restore", "--list"], stdin=f, stdout=DEVNULL, stderr=subprocess.PIPE), src)
         self.pg_recreate_empty()
         with open(src, "rb") as f:
-            p = self._pg_exec(["pg_restore", "-U", self.pg_user, "--no-owner", "--no-acl",
-                               f"--role={self.pg_user}", "-d", self.pg_db],
-                              stdin=f, stdout=DEVNULL, stderr=DEVNULL)
-        if p.returncode != 0:
-            warn(f"pg_restore terminou com avisos (rc={p.returncode}); normal entre backends diferentes.")
+            restore = self._pg_exec(["pg_restore", "-U", self.pg_user, "--no-owner", "--no-acl",
+                                     f"--role={self.pg_user}", "-d", self.pg_db],
+                                    stdin=f, stdout=DEVNULL, stderr=subprocess.PIPE)
+        self._check_restore(restore)
 
     # ------------------------------------------------------------- Neo4j
     def _neo4j_volume_sh(self, script, backup_dir=None, readonly=False):
-        """Roda `sh -c script` num container descartavel do graph-db, com o
-        mesmo volume /data montado (o graph-db precisa estar parado)."""
+        """Run `sh -c script` in a throwaway graph-db container with the same
+        /data volume mounted (graph-db must be stopped)."""
         args = ["run", "--rm", "--no-deps", "-T", "--entrypoint", "sh"]
         if backup_dir:
             args += ["-v", f"{backup_dir}:/backup" + (":ro" if readonly else "")]
         args += [self.SVC_NEO4J, "-c", script]
         if self._dc(*args, stdout=DEVNULL).returncode != 0:
-            raise RuntimeError(f"operacao no volume do Neo4j falhou: {script}")
+            raise RuntimeError(f"Neo4j volume operation failed: {script}")
 
     def neo4j_snapshot_to(self, dest: Path):
         f = shlex.quote(f"/backup/{dest.name}")
@@ -630,21 +753,21 @@ class DockerBackend(Backend):
     def neo4j_clean_graph(self):
         self._neo4j_volume_sh("rm -rf /data/databases/neo4j /data/transactions/neo4j")
 
-    # ----------------------------------------------------------- servicos
+    # ----------------------------------------------------------- services
     def start_app(self):
-        info("Subindo containers (pode demorar um pouco...)")
+        info("Starting containers (this can take a while...)")
         if self._dc("up", "-d", "--wait").returncode != 0:
-            warn("`docker compose up --wait` reportou falha; veja `docker compose logs`.")
+            warn("`docker compose up --wait` reported a failure; check `docker compose logs`.")
         if not wait_http(self.url, 180, 1):
-            warn(f"BloodHound nao respondeu em {self.url} a tempo. "
-                 f"Veja: docker compose -f {self.compose_file} logs {self.SVC_BH}")
+            warn(f"BloodHound did not answer at {self.url} in time. "
+                 f"Check: docker compose -f {self.compose_file} logs {self.SVC_BH}")
 
     def stop_app(self):
-        info("Parando bloodhound + graph-db")
+        info("Stopping bloodhound + graph-db")
         self._dc("stop", self.SVC_BH, self.SVC_NEO4J, stderr=DEVNULL)
 
     def stop_all(self):
-        info("Parando todos os containers")
+        info("Stopping all containers")
         self._dc("stop", stderr=DEVNULL)
 
     def login_hint(self):
@@ -653,7 +776,7 @@ class DockerBackend(Backend):
               if "Initial Password Set To:" in l]
         if pw:
             return f"Login: admin / {pw[-1]}"
-        return f"Login: admin (senha inicial: docker compose -f {self.compose_file} logs {self.SVC_BH})"
+        return f"Login: admin (initial password: docker compose -f {self.compose_file} logs {self.SVC_BH})"
 
     def _ps(self):
         raw = out(self.dc + ["ps", "-a", "--format", "json"])
@@ -666,22 +789,22 @@ class DockerBackend(Backend):
 
     def status_lines(self):
         ps = self._ps()
-        lines = [("Compose", str(self.compose_file)), ("Projeto", self.project)]
+        lines = [("Compose", str(self.compose_file)), ("Project", self.project)]
         for svc in (self.SVC_PG, self.SVC_NEO4J, self.SVC_BH):
             r = ps.get(svc)
             if not r:
-                state = "sem container"
+                state = "no container"
             else:
                 state = r.get("State", "?")
                 if r.get("Health"):
                     state += f" ({r['Health']})"
             lines.append((svc, state))
-        lines.append(("Volume Neo4j", self.neo4j_volume))
+        lines.append(("Neo4j volume", self.neo4j_volume))
         lines.append(("PG db/user", f"{self.pg_db} / {self.pg_user}"))
         return lines
 
 
-# ------------------------------------------------------- selecao de backend
+# ---------------------------------------------------------- backend selection
 COMPOSE_NAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 
 
@@ -693,8 +816,8 @@ def is_bh_compose(p: Path):
 
 
 def find_compose_file():
-    """Procura um compose do BloodHound subindo a partir do CWD (e em ./bloodhound),
-    depois em ~/bloodhound e ~/.config/bloodhound."""
+    """Look for a BloodHound compose file walking up from the CWD (and in
+    ./bloodhound), then in ~/bloodhound and ~/.config/bloodhound."""
     cwd = Path.cwd()
     dirs = [x for d in (cwd, *cwd.parents) for x in (d, d / "bloodhound")]
     home = real_home()
@@ -715,7 +838,7 @@ def parse_global_flags(argv):
         elif a == "--compose-file":
             compose = next(it, None)
             if not compose:
-                die("--compose-file precisa de um caminho")
+                die("--compose-file needs a path")
         elif a.startswith("--compose-file="):
             compose = a.split("=", 1)[1]
         else:
@@ -723,45 +846,32 @@ def parse_global_flags(argv):
     if compose and backend is None:
         backend = "docker"
     if compose and backend == "local":
-        die("--compose-file so faz sentido com --docker")
+        die("--compose-file only makes sense with --docker")
     return backend, compose, rest
 
 
 def resolve_backend(flag, compose_flag):
     cfg = load_user_config()
-    choice = flag or os.environ.get("BH_BACKEND") or cfg.get("backend")
+    # local is the default; docker is only used when the user picks it (flag, variable or saved config)
+    choice = flag or os.environ.get("BH_BACKEND") or cfg.get("backend") or "local"
     compose = compose_flag or os.environ.get("BH_COMPOSE_FILE") or cfg.get("compose_file")
 
-    if choice not in (None, "docker", "local"):
-        die(f"backend invalido: {choice!r} (use docker ou local)")
-
-    if choice is None:
-        compose = compose or find_compose_file()
-        has_docker = shutil.which("docker") is not None
-        if compose and has_docker:
-            choice = "docker"
-        elif LocalBackend.available():
-            if compose:
-                warn(f"Compose do BloodHound encontrado ({compose}), mas `docker` nao esta "
-                     f"instalado; usando o pacote local.")
-            choice = "local"
-        elif compose:
-            die(f"Compose do BloodHound encontrado ({compose}), mas `docker` nao esta instalado. "
-                f"Instale o Docker (com o plugin `docker compose`) ou o pacote "
-                f"(`sudo apt install bloodhound`).")
-        else:
-            die("Nenhum BloodHound encontrado: nem `docker` + compose do BloodHound, nem o "
-                "pacote Kali. Instale o pacote (`sudo apt install bloodhound`) ou aponte o "
-                "compose: --compose-file PATH")
+    if choice not in ("docker", "local"):
+        die(f"invalid backend: {choice!r} (use docker or local)")
 
     if choice == "docker":
         compose = compose or find_compose_file()
         if not compose:
-            die("docker-compose do BloodHound nao encontrado. Use --compose-file PATH "
-                "ou BH_COMPOSE_FILE=PATH")
+            die("Could not find BloodHound's docker-compose file (looked from this directory "
+                "upwards, in ~/bloodhound and in ~/.config/bloodhound).",
+                fix=["mkdir -p ~/bloodhound",
+                     f"curl -L -o ~/bloodhound/docker-compose.yml {COMPOSE_URL}",
+                     f"{SELF} --docker up",
+                     "",
+                     f"# already have the file somewhere else?  {SELF} --compose-file PATH up"])
         compose = Path(compose).expanduser().resolve()
         if not compose.is_file():
-            die(f"compose nao existe: {compose}")
+            die(f"compose file does not exist: {compose}")
         backend = DockerBackend(compose)
     else:
         backend = LocalBackend()
@@ -797,191 +907,213 @@ def read_meta(name):
 
 
 def snapshot_to(be, name, reason=""):
-    """Salva o estado VIVO atual na sessao `name` (Neo4j parado p/ consistencia)."""
+    """Save the current LIVE state into session `name` (Neo4j stopped, for consistency).
+    Writes to temporary files and only swaps them in at the end: if anything
+    fails, the session's previous snapshot stays intact."""
     sp = session_path(name)
     sp.mkdir(parents=True, exist_ok=True)
     chown_real(sp)
-    info(f"Salvando estado em '{name}' {reason}".rstrip())
+    info(f"Saving state to '{name}' {reason}".rstrip())
     be.stop_app()
     be.ensure_postgres()
-    if be.pg_db_exists():
-        be.pg_dump_to(sp / "pg.dump")
-    else:
-        warn(f"Banco nao existe (estado sujo?); pulando pg_dump.")
-    be.neo4j_snapshot_to(sp / "neo4j_data.tar.gz")
+    pg, neo = sp / "pg.dump", sp / "neo4j_data.tar.gz"
+    pg_tmp, neo_tmp = sp / "pg.dump.tmp", sp / "neo4j_data.tar.gz.tmp"
+    try:
+        has_pg = be.pg_db_exists()
+        if has_pg:
+            be.pg_dump_to(pg_tmp)
+        else:
+            warn(f"Database '{be.pg_db}' does not exist in PostgreSQL; this session's pg.dump was not updated.")
+        be.neo4j_snapshot_to(neo_tmp)
+        if has_pg:
+            os.replace(pg_tmp, pg)
+        os.replace(neo_tmp, neo)
+    finally:
+        pg_tmp.unlink(missing_ok=True)
+        neo_tmp.unlink(missing_ok=True)
     meta = read_meta(name)
     write_meta(name, meta.get("description", ""), meta.get("created"))
     chown_real(sp)
 
 
 def snapshot_active(be, reason=""):
-    """Persiste a sessao ativa (se houver uma nomeada) antes de algo destrutivo."""
-    name = active_session()
+    """Persist the active session (if there is a named one) before anything destructive."""
+    name = active_session(be.name)
     if name:
         snapshot_to(be, name, reason)
     else:
-        warn("Sessao atual sem nome (scratch): dados nao salvos serao descartados.")
+        warn("Current session is unnamed (scratch): unsaved data will be discarded.")
 
 
 def require_existing(name, usage):
     if not name or not valid_name(name):
-        die(usage if not name else f"nome invalido: {name}")
+        die(usage if not name else f"invalid name: {name}")
     if not session_path(name).exists():
-        die(f"Sessao '{name}' nao existe. Veja 'list'.")
+        die(f"Session '{name}' does not exist. See 'list'.")
 
 
-# -------------------------------------------------------------------- comandos
+# ------------------------------------------------------------------- commands
 def cmd_up(args, be):
-    name = active_session()
+    name = active_session(be.name)
     be.ensure_postgres()
     be.start_app()
     print()
-    label = f"{CYN}{name}{R}" if name else f"{YLW}(scratch, sem nome){R}"
-    info(f"BloodHound no ar  |  sessao: {label}  |  {be.url}")
+    label = f"{CYN}{name}{R}" if name else f"{YLW}(scratch, unnamed){R}"
+    info(f"BloodHound is up  |  session: {label}  |  {be.url}")
     open_browser(be.url)
 
 
 def cmd_new(args, be):
     if not args or not valid_name(args[0]):
-        die("uso: BH_Handler.py new <nome> [descricao]")
+        die("usage: BH_Handler.py new <name> [description]")
     name, desc = args[0], " ".join(args[1:])
     if session_path(name).exists():
-        die(f"Sessao '{name}' ja existe. Use 'use {name}' ou outro nome.")
-    snapshot_active(be, reason="(antes de criar a nova)")
-    info(f"Criando sessao LIMPA '{name}'")
+        die(f"Session '{name}' already exists. Use 'use {name}' or pick another name.")
+    snapshot_active(be, reason="(before creating the new one)")
+    # from here on the live state is no longer the old session's: if anything fails
+    # halfway, the next command must not save that partial state on top of it
+    set_active(be.name, None)
+    info(f"Creating CLEAN session '{name}'")
     be.stop_app()
     be.ensure_postgres()
     be.pg_recreate_empty()
     be.neo4j_clean_graph()
     session_path(name).mkdir(parents=True, exist_ok=True)
     write_meta(name, desc)
-    set_active(name)
+    set_active(be.name, name)
     chown_real(session_path(name))
     be.start_app()
     print()
-    info(f"Sessao '{name}' criada, vazia e ativa. {be.url}")
+    info(f"Session '{name}' created, empty and active. {be.url}")
     info(be.login_hint())
     open_browser(be.url)
 
 
 def cmd_clean(args, be):
-    snapshot_active(be, reason="(antes de limpar)")
-    info("Zerando os bancos (scratch limpo)")
+    snapshot_active(be, reason="(before cleaning)")
+    set_active(be.name, None)
+    info("Wiping the databases (clean scratch)")
     be.stop_app()
     be.ensure_postgres()
     be.pg_recreate_empty()
     be.neo4j_clean_graph()
-    set_active(None)
     be.start_app()
     print()
-    info(f"BloodHound limpo e no ar (scratch, sem nome). {be.url}")
+    info(f"BloodHound is clean and up (scratch, unnamed). {be.url}")
     info(be.login_hint())
     open_browser(be.url)
 
 
 def cmd_use(args, be):
     name = args[0] if args else None
-    require_existing(name, "uso: BH_Handler.py use <nome>")
-    if active_session() == name:
-        info(f"'{name}' ja e a ativa. Subindo...")
+    require_existing(name, "usage: BH_Handler.py use <name>")
+    if active_session(be.name) == name:
+        info(f"'{name}' is already the active session. Starting...")
         cmd_up([], be)
         return
-    snapshot_active(be, reason="(antes de trocar)")
-    info(f"Carregando sessao '{name}'")
+    snapshot_active(be, reason="(before switching)")
+    set_active(be.name, None)       # same reason as in cmd_new
+    info(f"Loading session '{name}'")
     be.stop_app()
     be.ensure_postgres()
     sp = session_path(name)
-    if (sp / "pg.dump").exists():
-        be.pg_restore_from(sp / "pg.dump")
+    pg = sp / "pg.dump"
+    if pg.exists() and pg.stat().st_size > 0:
+        be.pg_restore_from(pg)
     else:
-        warn("sessao sem dump PostgreSQL; criando banco vazio")
+        warn("session has no PostgreSQL dump (or an empty one); creating an empty database")
         be.pg_recreate_empty()
     if (sp / "neo4j_data.tar.gz").exists():
         be.neo4j_restore_from(sp / "neo4j_data.tar.gz")
     else:
-        warn("sessao sem snapshot Neo4j; limpando grafo")
+        warn("session has no Neo4j snapshot; cleaning the graph")
         be.neo4j_clean_graph()
-    set_active(name)
+    set_active(be.name, name)
     be.start_app()
     print()
-    info(f"Sessao '{name}' ativa. {be.url}")
+    info(f"Session '{name}' is active. {be.url}")
     open_browser(be.url)
 
 
 def cmd_save(args, be):
-    name = args[0] if args else active_session()
+    name = args[0] if args else active_session(be.name)
     if not name:
-        die("Sem sessao ativa. Use: BH_Handler.py save <nome>")
+        die("No active session. Use: BH_Handler.py save <name>")
     if not valid_name(name):
-        die(f"nome invalido: {name}")
+        die(f"invalid name: {name}")
     is_new = not session_path(name).exists()
-    snapshot_to(be, name, reason="(checkpoint manual)")
+    snapshot_to(be, name, reason="(manual checkpoint)")
     if args:
-        set_active(name)
-    info(f"{'Criada e salva' if is_new else 'Salva'} a sessao '{name}'. Reabrindo...")
+        set_active(be.name, name)
+    info(f"{'Created and saved' if is_new else 'Saved'} session '{name}'. Reopening...")
     be.start_app()
 
 
 def cmd_list(args, be=None):
-    act = active_session()
+    markers = active_markers()
+    act = {f.read_text().strip() for f in markers}
     names = sorted(p.name for p in SESS_DIR.iterdir() if p.is_dir())
     if not names:
-        info("Nenhuma sessao salva ainda. Crie com:  BH_Handler.py new <nome>")
-        if act is None:
-            info("Sessao viva atual: scratch (sem nome). Salve com:  save <nome>")
+        info("No saved sessions yet. Create one with:  BH_Handler.py new <name>")
+        if not markers:
+            info("Current live session: scratch (unnamed). Save it with:  save <name>")
         return
-    print(f"\n{B}Sessoes BloodHound{R}   (* = ativa)\n")
-    print(f"   {'NOME':<18}{'CRIADA':<20}{'TAM':>7}  DESCRICAO")
+    print(f"\n{B}BloodHound sessions{R}   (* = active)\n")
+    print(f"   {'NAME':<18}{'CREATED':<20}{'SIZE':>7}  DESCRIPTION")
     print(f"   {'-'*16:<18}{'-'*18:<20}{'-'*5:>7}  {'-'*18}")
     for n in names:
         meta = read_meta(n)
         size = (out(["du", "-sh", str(session_path(n))]).split("\t") or ["-"])[0] or "-"
-        mark = f"{GRN}*{R}" if n == act else " "
+        mark = f"{GRN}*{R}" if n in act else " "
         created = (meta.get("created") or "?")[:19].replace("T", " ")
         print(f" {mark} {n:<18}{created:<20}{size:>7}  {meta.get('description','')}")
-    if act is None:
-        print(f"\n   (sessao viva atual: scratch, sem nome)")
+    if not markers:
+        print("\n   (current live session: scratch, unnamed)")
+    elif len(markers) > 1:
+        print("\n   active: " + ", ".join(
+            f"{f.read_text().strip()} ({f.suffix[1:] or 'backend not recorded'})" for f in markers))
     print()
 
 
 def cmd_del(args, be=None):
     name = args[0] if args else None
-    require_existing(name, "uso: BH_Handler.py del <nome>")
-    if active_session() == name:
-        die(f"'{name}' e a sessao ATIVA. Troque com 'use <outra>' ou 'clean' antes de apagar.")
+    require_existing(name, "usage: BH_Handler.py del <name>")
+    if any(f.read_text().strip() == name for f in active_markers()):
+        die(f"'{name}' is the ACTIVE session. Switch with 'use <other>' or 'clean' before deleting it.")
     shutil.rmtree(session_path(name))
-    info(f"Sessao '{name}' removida.")
+    info(f"Session '{name}' deleted.")
 
 
 def cmd_rename(args, be=None):
     if len(args) < 2 or not valid_name(args[1]):
-        die("uso: BH_Handler.py rename <antigo> <novo>")
+        die("usage: BH_Handler.py rename <old> <new>")
     old, new = args[0], args[1]
-    require_existing(old, "uso: BH_Handler.py rename <antigo> <novo>")
+    require_existing(old, "usage: BH_Handler.py rename <old> <new>")
     if session_path(new).exists():
-        die(f"Sessao '{new}' ja existe.")
+        die(f"Session '{new}' already exists.")
     session_path(old).rename(session_path(new))
     meta = read_meta(new)
     write_meta(new, meta.get("description", ""), meta.get("created"))
-    if active_session() == old:
-        set_active(new)
+    for f in active_markers():
+        if f.read_text().strip() == old:
+            f.write_text(new)
     info(f"'{old}' -> '{new}'")
 
 
 def cmd_stop(args, be):
     be.stop_all()
-    info(f"Servicos parados{be.stop_note}.")
+    info(f"Services stopped{be.stop_note}.")
 
 
 def cmd_status(args, be):
-    act = active_session()
-    print(f"\n{B}Status BloodHound{R}")
-    print(f"  {'Backend':<13}: {CYN}{be.name}{R}")
-    print(f"  {'Sessao ativa':<13}: " + (f"{CYN}{act}{R}" if act else f"{YLW}(scratch, sem nome){R}"))
+    act = active_session(be.name)
+    print(f"\n{B}BloodHound status{R}")
+    print(f"  {'Backend':<14}: {CYN}{be.name}{R}")
+    print(f"  {'Active session':<14}: " + (f"{CYN}{act}{R}" if act else f"{YLW}(scratch, unnamed){R}"))
     for label, value in be.status_lines():
-        print(f"  {label:<13}: {value}")
-    print(f"  {'URL':<13}: {be.url}  [{'no ar' if http_up(be.url) else 'fora do ar'}]")
-    print(f"  {'Sessoes em':<13}: {SESS_DIR}\n")
+        print(f"  {label:<14}: {value}")
+    print(f"  {'URL':<14}: {be.url}  [{'up' if http_up(be.url) else 'down'}]")
+    print(f"  {'Sessions in':<14}: {SESS_DIR}\n")
 
 
 def cmd_help(args=None, be=None):
@@ -1002,7 +1134,7 @@ COMMANDS = {
     "help": cmd_help, "-h": cmd_help, "--help": cmd_help,
 }
 
-# so mexem nos arquivos de sessao: nao precisam de backend nem de root
+# these only touch the session files: no backend and no root needed
 NO_BACKEND = {cmd_list, cmd_del, cmd_rename}
 
 
@@ -1015,7 +1147,7 @@ def main():
 
     handler = COMMANDS.get(argv[0])
     if not handler:
-        err(f"comando desconhecido: {argv[0]}\n")
+        err(f"unknown command: {argv[0]}\n")
         cmd_help()
         sys.exit(1)
 
@@ -1025,15 +1157,21 @@ def main():
         return
 
     be = resolve_backend(flag, compose_flag)
-    # valida antes do sudo: falta de pacote/docker nao deve pedir senha
+    # validate before sudo: a missing package/docker must not ask for a password
     be.check()
     if be.needs_root and os.geteuid() != 0:
         os.execvp("sudo", ["sudo", "-E", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
+    adopt_legacy_active(be.name)
+    before = active_session(be.name)
     try:
         handler(argv[1:], be)
     except (RuntimeError, subprocess.CalledProcessError) as e:
-        die(str(e))
+        err(str(e))
+        if before and active_session(be.name) is None:
+            warn(f"Session '{before}' was saved before the failure and the live state is now unnamed. "
+                 f"To go back to it: BH_Handler.py use {before}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
