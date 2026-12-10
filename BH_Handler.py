@@ -85,15 +85,28 @@ def warn(msg): print(f"{YLW}[!]{R} {msg}")
 def err(msg):  print(f"{RED}[x]{R} {msg}", file=sys.stderr)
 
 
-def die(msg, fix=None):
-    """Fatal error. `fix` = ready-made lines for the user to copy and paste."""
+def report(msg, fix=None):
+    """Print an error. `fix` = ready-made lines for the user to copy and paste."""
     err(msg)
     if fix:
         print("\n  To fix it, copy and paste:\n", file=sys.stderr)
         for line in fix:
             print(f"    {line}", file=sys.stderr)
         print(file=sys.stderr)
+
+
+def die(msg, fix=None):
+    """Fatal error: report it (with the lines to fix it, when given) and leave."""
+    report(msg, fix)
     sys.exit(1)
+
+
+class Fixable(RuntimeError):
+    """A failure the user can solve: `fix` = ready-made lines to copy and paste (see die)."""
+
+    def __init__(self, msg, fix):
+        super().__init__(msg)
+        self.fix = fix
 
 
 # how to call this script from any directory (used in the suggested commands)
@@ -646,6 +659,7 @@ class DockerBackend(Backend):
         self.pg_user = self.pg_db = "bloodhound"
         self.neo4j_volume = f"{self.project}_neo4j-data"
         self.ports = []                         # host ports the project publishes (set by check)
+        self._images_ok = False                 # set by pull_missing, so it only looks once per run
         self.retry = f"{SELF} --docker up"      # what to run again after applying a fix
 
     def _dc(self, *args, **kw):
@@ -721,6 +735,7 @@ class DockerBackend(Backend):
         return p.stdout.strip()
 
     def ensure_postgres(self):
+        self.pull_missing()     # no network on the first run: stop here, with the lines to fix it
         if self._dc("up", "-d", "--wait", self.SVC_PG).returncode != 0:
             die(f"Could not start the {self.SVC_PG} service.")
 
@@ -789,17 +804,38 @@ class DockerBackend(Backend):
 
     # ----------------------------------------------------------- services
     def pull_missing(self):
-        """Download the images the project still lacks, with the progress on screen
-        (views run compose with COMPOSE_PROGRESS=quiet, so a first download would look hung)."""
+        """Download the images the project still lacks, with the progress on screen. Only the
+        missing ones, one by one: `docker compose pull` would also refresh the others and
+        could bring a newer BloodHound (`latest`) without anyone asking for it."""
+        if self._images_ok:
+            return
         images = out(self.dc + ["config", "--images"], env=self.env).split()
         missing = [i for i in images
                    if run(["docker", "image", "inspect", i], stdout=DEVNULL, stderr=DEVNULL).returncode != 0]
-        if not missing:
-            return
-        info(f"Downloading {len(missing)} image(s), first time only: {', '.join(missing)}")
-        env = {k: v for k, v in (self.env or os.environ).items() if k != "COMPOSE_PROGRESS"}
-        if run(self.dc + ["pull"], env=env).returncode != 0:
-            raise RuntimeError("`docker compose pull` failed.")
+        if missing:
+            info(f"Downloading {len(missing)} image(s), first time only: {', '.join(missing)}")
+        for image in missing:
+            if run(["docker", "pull", image]).returncode != 0:
+                names, archive = " ".join(missing), "bloodhound-images.tar.gz"
+                raise Fixable(
+                    f"Could not download the BloodHound image {image} (`docker pull` failed; "
+                    "its own error is right above).",
+                    fix=["# most of the time this machine cannot reach the internet: no DNS, or a route problem",
+                         "# (for instance a VPN or a lab network that took over the default route). Check it:",
+                         "getent hosts registry-1.docker.io || echo 'no DNS / no internet on this machine'",
+                         "ip route show default",
+                         "# if `sudo apt update` fails as well, it is this machine's network or route, not Docker:",
+                         "sudo apt update",
+                         "# once those work, run it again:",
+                         self.retry,
+                         "",
+                         "# no internet here at all? On a machine that has it:",
+                         f'for i in {names}; do docker pull "$i"; done',
+                         f"docker save {names} | gzip > {archive}",
+                         "# copy that file to this machine and then:",
+                         f"docker load -i {archive}",
+                         self.retry])
+        self._images_ok = True
 
     def init_databases(self):
         """First start of a brand-new project: both databases come up once, so that Neo4j
@@ -1163,7 +1199,9 @@ def close_view(name):
 def open_view(name, compose_flag):
     require_existing(name, VIEW_USAGE)
     views = load_views()
-    retry = f"view {shlex.quote(name)}"
+    # the suggested commands repeat --compose-file when it was given (a view never saves it)
+    flag = f"--compose-file {shlex.quote(str(compose_flag))} " if compose_flag else ""
+    retry = f"{flag}view {shlex.quote(name)}"
     if name in views:
         be = view_backend(views[name])
         be.retry = f"{SELF} {retry}"
@@ -1514,8 +1552,7 @@ def main():
         try:
             cmd_view(argv[1:], compose_flag)
         except (RuntimeError, subprocess.CalledProcessError) as e:
-            err(str(e))
-            sys.exit(1)
+            die(str(e), fix=getattr(e, "fix", None))
         return
 
     be = resolve_backend(flag, compose_flag)
@@ -1529,7 +1566,7 @@ def main():
     try:
         handler(argv[1:], be)
     except (RuntimeError, subprocess.CalledProcessError) as e:
-        err(str(e))
+        report(str(e), getattr(e, "fix", None))
         if before and active_session(be.name) is None:
             warn(f"Session '{before}' was saved before the failure and the live state is now unnamed. "
                  f"To go back to it: BH_Handler.py use {before}")

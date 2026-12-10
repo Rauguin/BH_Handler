@@ -52,7 +52,8 @@ engajamentos **sem mexer no BloodHound na mão** — sai de "um domínio por vez
 - **Root só quando precisa** — o `local` se auto-eleva com sudo; o `docker` roda como
   seu usuário (basta estar no grupo `docker`).
 - **Erro já vem com a solução** — se faltar o BloodHound, o setup inicial, o Docker ou
-  o compose, a mensagem traz os comandos prontos para copiar e colar.
+  o compose, ou se as imagens do Docker não puderem ser baixadas, a mensagem traz os
+  comandos prontos para copiar e colar.
 - **Cópias lado a lado** — `view <nome>` abre uma cópia descartável de uma sessão salva
   ao lado da principal, em porta própria, para comparar duas coletas na mesma tela.
 
@@ -178,7 +179,8 @@ uma coleta de meses atrás ao lado da atual, para ver quais ACLs mudaram.
   compose próprio (containers, volumes e portas, a partir da 8081), então nunca toca na
   instância principal, que pode continuar no `local`. Precisa do Docker e do compose
   oficial; se faltar um deles, o erro mostra os comandos (bloco "docker" de
-  [Primeira vez](#primeira-vez)).
+  [Primeira vez](#primeira-vez)). A primeira cópia também baixa as imagens do Docker:
+  veja [Imagens do Docker](#imagens-do-docker).
 - **É uma cópia, e é descartável.** Os arquivos da sessão são apenas lidos. Nada do que
   você fizer na cópia (marcações, queries salvas) é gravado de volta, e fechar a cópia
   a apaga. A imagem do BloodHound no Docker pode ser mais nova que o pacote Kali; nesse
@@ -204,7 +206,8 @@ uma coleta de meses atrás ao lado da atual, para ver quais ACLs mudaram.
   `neo4j`, `pg_lsclusters`, `psql`, `runuser` no `PATH` (o script valida)
 - **docker:** Docker + plugin `docker compose` v2, usuário com acesso ao daemon e o
   [docker-compose oficial](https://github.com/SpecterOps/BloodHound) (serviços
-  `app-db`, `graph-db`, `bloodhound`)
+  `app-db`, `graph-db`, `bloodhound`). A primeira execução baixa as imagens: veja
+  [Imagens do Docker](#imagens-do-docker)
 - **view:** o mesmo que o **docker**, mesmo quando o backend principal é o `local`
 
 ### Primeira vez
@@ -229,6 +232,41 @@ mkdir -p ~/bloodhound
 curl -L -o ~/bloodhound/docker-compose.yml \
   https://raw.githubusercontent.com/SpecterOps/BloodHound/main/examples/docker-compose/docker-compose.yml
 ./BH_Handler.py --docker up
+```
+
+### Imagens do Docker
+
+O primeiro comando com `--docker`, ou o primeiro `view`, baixa as imagens que o compose
+usa (BloodHound, PostgreSQL e Neo4j: perto de 2 GB em disco). Só as que faltam são
+baixadas, uma de cada vez. Uma imagem que já está na máquina nunca é atualizada, então um
+BloodHound `latest` mais novo não entra sozinho; para atualizar de propósito, rode você
+mesmo o `docker pull` nela.
+
+Se o download falhar, o erro traz as linhas abaixo. Na maioria das vezes a máquina não
+alcança a internet: sem DNS, ou com problema de rota (por exemplo uma VPN ou rede de
+laboratório que tomou a rota padrão).
+
+```bash
+getent hosts registry-1.docker.io    # sem resposta: sem DNS / sem internet
+ip route show default                 # a rota padrão continua lá?
+sudo apt update                       # falha também: é a rede ou a rota da máquina, não o Docker
+```
+
+Uma máquina sem internet nenhuma pode receber as imagens de outra que tenha. O erro
+imprime estas linhas com os nomes exatos das imagens do seu compose; as de baixo são as
+do arquivo oficial hoje.
+
+```bash
+# na máquina com internet
+docker pull docker.io/specterops/bloodhound:latest
+docker pull docker.io/library/postgres:18
+docker pull docker.io/library/neo4j:4.4.42
+docker save docker.io/specterops/bloodhound:latest docker.io/library/postgres:18 \
+  docker.io/library/neo4j:4.4.42 | gzip > bloodhound-images.tar.gz
+
+# copie o arquivo para a máquina sem internet e, nela:
+docker load -i bloodhound-images.tar.gz
+./BH_Handler.py --docker up          # ou: ./BH_Handler.py view <nome>
 ```
 
 ## Windows (via WSL2)

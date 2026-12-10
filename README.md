@@ -50,7 +50,8 @@ at a time" to "as many engagements as you want, side by side".
 - **Root only when needed:** `local` elevates itself with sudo; `docker` runs as your
   user (being in the `docker` group is enough).
 - **Errors come with the fix:** if BloodHound, the first-time setup, Docker or the
-  compose file is missing, the message brings the commands ready to copy and paste.
+  compose file is missing, or the Docker images cannot be downloaded, the message brings
+  the commands ready to copy and paste.
 - **Side-by-side views:** `view <name>` opens a disposable copy of a saved session next
   to the main one, on its own port, to compare two collections on the same screen.
 
@@ -178,7 +179,8 @@ example, a collection from months ago beside the current one, to see which ACLs 
   own (containers, volumes and ports, from 8081 up), so it never touches the main
   instance, which can stay on `local`. It needs Docker and the official compose file;
   if either is missing, the error shows the commands (the "docker" block in
-  [First time](#first-time)).
+  [First time](#first-time)). The first view also downloads the Docker images: see
+  [Docker images](#docker-images).
 - **It is a copy, and it is disposable.** The session files are only read. Nothing you do
   in a view (marks, saved queries) is saved back, and closing the view deletes it. The
   BloodHound image in Docker can be newer than the Kali package; it then upgrades the
@@ -203,7 +205,8 @@ example, a collection from months ago beside the current one, to see which ACLs 
   `neo4j`, `pg_lsclusters`, `psql`, `runuser` in `PATH` (the script checks)
 - **docker:** Docker + the `docker compose` v2 plugin, a user with access to the daemon
   and the [official docker-compose](https://github.com/SpecterOps/BloodHound) (services
-  `app-db`, `graph-db`, `bloodhound`)
+  `app-db`, `graph-db`, `bloodhound`). The first run downloads the images: see
+  [Docker images](#docker-images)
 - **view:** the same as **docker**, even when the main backend is `local`
 
 ### First time
@@ -228,6 +231,41 @@ mkdir -p ~/bloodhound
 curl -L -o ~/bloodhound/docker-compose.yml \
   https://raw.githubusercontent.com/SpecterOps/BloodHound/main/examples/docker-compose/docker-compose.yml
 ./BH_Handler.py --docker up
+```
+
+### Docker images
+
+The first `--docker` command, or the first `view`, downloads the images the compose file
+uses (BloodHound, PostgreSQL and Neo4j: close to 2 GB on disk). Only the missing ones are
+pulled, one at a time. An image that is already on the machine is never refreshed, so a
+newer BloodHound `latest` does not come in on its own; to update on purpose, run
+`docker pull` on it yourself.
+
+If the download fails, the error brings the lines below. Most of the time the machine
+cannot reach the internet: no DNS, or a route problem (for instance a VPN or a lab
+network that took over the default route).
+
+```bash
+getent hosts registry-1.docker.io    # no answer: no DNS / no internet
+ip route show default                 # is the default route still there?
+sudo apt update                       # fails as well: it is the machine's network or route, not Docker
+```
+
+A machine with no internet at all can receive the images from one that has them. The
+error prints these lines with the exact image names of your compose file; the ones below
+are those of the official file today.
+
+```bash
+# on the machine with internet
+docker pull docker.io/specterops/bloodhound:latest
+docker pull docker.io/library/postgres:18
+docker pull docker.io/library/neo4j:4.4.42
+docker save docker.io/specterops/bloodhound:latest docker.io/library/postgres:18 \
+  docker.io/library/neo4j:4.4.42 | gzip > bloodhound-images.tar.gz
+
+# copy the file to the machine without internet and, there:
+docker load -i bloodhound-images.tar.gz
+./BH_Handler.py --docker up          # or: ./BH_Handler.py view <name>
 ```
 
 ## Windows (via WSL2)
